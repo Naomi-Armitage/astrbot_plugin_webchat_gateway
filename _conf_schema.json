@@ -195,10 +195,10 @@
       "provider": {
         "type": "string",
         "description": "搜索引擎提供方",
-        "hint": "gemini_native = 免外部 Key，对 Gemini 聊天模型按次开启原生 googleSearch（非 Gemini 时自动回退为 gemini_search）；gemini_search = 免外部 Key，复用 AstrBot 的 Gemini 源执行 Google Search 前置检索并支持所有模型；astrbot = 复用 AstrBot 全局搜索密钥；或选择独立引擎。",
+        "hint": "native = 免外部 Key，自动按当前聊天模型按次切换原生联网（Gemini→googleSearch、GPT/OpenAI Responses→web_search、Claude→web_search_20250305、xAI→xai_native_search、OpenRouter→web plugin；无原生联网的普通 Chat Completions 自动回退 gemini_search）；gemini_search = 统一用 Gemini Google Search 前置检索；astrbot = 复用 AstrBot 全局搜索密钥；或选择独立引擎。",
         "options": [
           "astrbot",
-          "gemini_native",
+          "native",
           "gemini_search",
           "tavily",
           "bocha",
@@ -214,19 +214,19 @@
       "api_key": {
         "type": "string",
         "description": "搜索引擎 API Key",
-        "hint": "provider=astrbot / gemini_native / gemini_search 时留空即可自动复用 AstrBot 内已配置的密钥（填写则优先覆盖）；provider=searxng 时无需填写；其它独立引擎必填。",
+        "hint": "provider=astrbot / native / gemini_search 时留空即可自动复用 AstrBot 内已配置的密钥（填写则优先覆盖）；provider=searxng 时无需填写；其它独立引擎必填。",
         "default": ""
       },
       "endpoint": {
         "type": "string",
         "description": "自定义搜索接口地址（可选）",
-        "hint": "provider=searxng 时必填（形如 https://searx.example.com）；gemini_search / gemini_native 留空自动复用 AstrBot Gemini 源地址；其它引擎留空走官方地址。",
+        "hint": "provider=searxng 时必填（形如 https://searx.example.com）；gemini_search / native 回退时留空自动复用 AstrBot Gemini 源地址；其它引擎留空走官方地址。",
         "default": ""
       },
       "model": {
         "type": "string",
         "description": "Gemini 检索模型（可选）",
-        "hint": "仅 gemini_search（及 gemini_native 回退）使用；留空自动复用 AstrBot 已配的 Gemini 模型（如 gemini-4-neon），也可指定更轻快的模型。",
+        "hint": "仅 gemini_search（及 native 在普通 Chat Completions 模型回退时）使用；留空自动复用 AstrBot 已配的 Gemini 模型（如 gemini-4-neon），也可指定更轻快的模型。",
         "default": ""
       },
       "trigger_mode": {

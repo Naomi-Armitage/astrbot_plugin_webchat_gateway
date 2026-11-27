@@ -6,11 +6,20 @@ never carries `tools` / `func_tool`, this works uniformly across OpenAI,
 Anthropic, and Google/Gemini providers — even behind upstream gateways
 that block `tools` or `googleSearch` payloads.
 
-Also supports zero-external-key Gemini modes:
-  * `provider="gemini_native"`: toggles AstrBot's native Gemini
-    `gm_native_search` (`googleSearch`) per-turn via a concurrency-safe
-    `ContextVar` proxy when chatting on a Gemini provider, falling back to
-    `gemini_search` pre-search when the active chat provider is non-Gemini.
+Also supports zero-external-key model-native modes:
+  * `provider="native"` (alias `gemini_native`): automatically adapts to the
+    active chat provider per turn via a concurrency-safe `ContextVar` proxy:
+      - Google Gemini (`googlegenai_chat_completion`): `gm_native_search`
+      - OpenAI Responses (`openai_responses`): `custom_extra_body.tools`
+        (`{"type": "web_search"}`)
+      - Anthropic Claude (`anthropic_chat_completion`): `custom_extra_body.tools`
+        (`{"type": "web_search_20250305", "name": "web_search", "max_uses": 5}`)
+      - xAI Grok (`xai_chat_completion`): `xai_native_search`
+      - OpenRouter (`openrouter_chat_completion` / `openrouter.ai`):
+        `custom_extra_body.plugins` (`{"id": "web"}`)
+    When the active chat provider has no native search adapter (e.g. generic
+    `openai_chat_completion`), falls back to `gemini_search` pre-search if a
+    Gemini provider is configured in AstrBot.
   * `provider="gemini_search"`: calls Gemini's `:generateContent` endpoint
     with `tools: [{"googleSearch": {}}]` (auto-reusing AstrBot's configured
     Gemini credentials/base URL or explicit overrides) and injects grounded
@@ -38,7 +47,7 @@ from astrbot.api import logger
 
 SUPPORTED_PROVIDERS: tuple[str, ...] = (
     "astrbot",
-    "gemini_native",
+    "native",
     "gemini_search",
     "tavily",
     "bocha",
@@ -49,6 +58,10 @@ SUPPORTED_PROVIDERS: tuple[str, ...] = (
     "serpapi",
     "searxng",
 )
+
+_PROVIDER_ALIASES: dict[str, str] = {
+    "gemini_native": "native",
+}
 
 SUPPORTED_TRIGGER_MODES: tuple[str, ...] = ("manual", "always", "auto")
 
@@ -89,27 +102,139 @@ _MAX_TITLE_CHARS = 200
 _MAX_SNIPPET_CHARS = 600
 _MAX_GEMINI_SUMMARY_CHARS = 1200
 
-_GEMINI_NATIVE_SEARCH_OVERRIDE: contextvars.ContextVar[bool | None] = (
-    contextvars.ContextVar("wcg_gemini_native_search", default=None)
+_NATIVE_SEARCH_OVERRIDE: contextvars.ContextVar[tuple[str, bool] | None] = (
+    contextvars.ContextVar("wcg_native_search", default=None)
 )
+
+
+def detect_native_search_kind_from_dict(cfg: dict[str, Any]) -> str | None:
+    """Return native search adapter kind from a provider / source config dict."""
+    ptype = str(cfg.get("type") or "").strip().lower()
+    pvendor = str(cfg.get("provider") or "").strip().lower()
+    api_base = str(cfg.get("api_base") or "").strip().lower()
+    if "googlegenai" in ptype or "gemini" in ptype or pvendor == "google":
+        return "gemini"
+    if "responses" in ptype:
+        return "openai_responses"
+    if "anthropic" in ptype or pvendor == "anthropic":
+        return "anthropic"
+    if "xai" in ptype or pvendor == "xai":
+        return "xai"
+    if "openrouter" in ptype or pvendor == "openrouter" or "openrouter.ai" in api_base:
+        return "openrouter"
+    return None
+
+
+def detect_native_search_kind(provider: Any) -> str | None:
+    """Detect which native web-search mechanism an AstrBot provider supports."""
+    if provider is None:
+        return None
+    cfg = getattr(provider, "provider_config", None)
+    if isinstance(cfg, dict):
+        kind = detect_native_search_kind_from_dict(cfg)
+        if kind is not None:
+            return kind
+    api_base = str(getattr(provider, "api_base", "") or "").strip().lower()
+    cls_name = type(provider).__name__.lower()
+    if "googlegenai" in cls_name or "gemini" in cls_name:
+        return "gemini"
+    if "responses" in cls_name:
+        return "openai_responses"
+    if "anthropic" in cls_name:
+        return "anthropic"
+    if "xai" in cls_name:
+        return "xai"
+    if "openrouter" in cls_name or "openrouter.ai" in api_base:
+        return "openrouter"
+    return None
 
 
 def is_gemini_provider(provider: Any) -> bool:
     """Return True when ``provider`` looks like an AstrBot Google/Gemini provider."""
-    if provider is None:
+    return detect_native_search_kind(provider) == "gemini"
+
+
+def _is_openai_responses_search_tool(tool: Any) -> bool:
+    return isinstance(tool, dict) and str(tool.get("type") or "").strip().lower().startswith(
+        "web_search"
+    )
+
+
+def _is_anthropic_search_tool(tool: Any) -> bool:
+    if not isinstance(tool, dict):
         return False
-    cfg = getattr(provider, "provider_config", None)
-    if isinstance(cfg, dict):
-        ptype = str(cfg.get("type") or "").strip().lower()
-        pvendor = str(cfg.get("provider") or "").strip().lower()
-        if "googlegenai" in ptype or "gemini" in ptype or pvendor == "google":
-            return True
-    cls_name = type(provider).__name__.lower()
-    return "googlegenai" in cls_name or "gemini" in cls_name
+    ttype = str(tool.get("type") or "").strip().lower()
+    tname = str(tool.get("name") or "").strip().lower()
+    return ttype.startswith("web_search") or tname == "web_search"
+
+
+def _is_openrouter_web_plugin(plugin: Any) -> bool:
+    return isinstance(plugin, dict) and str(plugin.get("id") or "").strip().lower() == "web"
+
+
+def _apply_native_extra_body(
+    backing_extra: Any, kind: str, enabled: bool
+) -> dict[str, Any]:
+    """Return a fresh ``custom_extra_body`` copy with native search toggled."""
+    out: dict[str, Any] = (
+        dict(backing_extra) if isinstance(backing_extra, dict) else {}
+    )
+    if kind == "openai_responses":
+        raw_tools = out.get("tools")
+        tools = list(raw_tools) if isinstance(raw_tools, list) else []
+        if enabled:
+            if not any(_is_openai_responses_search_tool(t) for t in tools):
+                tools.append({"type": "web_search"})
+            out["tools"] = tools
+        else:
+            filtered = [t for t in tools if not _is_openai_responses_search_tool(t)]
+            if filtered:
+                out["tools"] = filtered
+            else:
+                out.pop("tools", None)
+        return out
+
+    if kind == "anthropic":
+        raw_tools = out.get("tools")
+        tools = list(raw_tools) if isinstance(raw_tools, list) else []
+        if enabled:
+            if not any(_is_anthropic_search_tool(t) for t in tools):
+                tools.append(
+                    {
+                        "type": "web_search_20250305",
+                        "name": "web_search",
+                        "max_uses": 5,
+                    }
+                )
+            out["tools"] = tools
+        else:
+            filtered = [t for t in tools if not _is_anthropic_search_tool(t)]
+            if filtered:
+                out["tools"] = filtered
+            else:
+                out.pop("tools", None)
+        return out
+
+    if kind == "openrouter":
+        raw_plugins = out.get("plugins")
+        plugins = list(raw_plugins) if isinstance(raw_plugins, list) else []
+        if enabled:
+            if not any(_is_openrouter_web_plugin(p) for p in plugins):
+                plugins.append({"id": "web"})
+            out["plugins"] = plugins
+        else:
+            filtered = [p for p in plugins if not _is_openrouter_web_plugin(p)]
+            if filtered:
+                out["plugins"] = filtered
+            else:
+                out.pop("plugins", None)
+        return out
+
+    return out
 
 
 class _ContextAwareProviderConfig(dict):
-    """Dict proxy applying task-local ``gm_native_search`` overrides safely.
+    """Dict proxy applying task-local native search overrides safely.
 
     Other asyncio tasks sharing the same AstrBot provider instance continue
     reading the unmodified backing configuration dict.
@@ -119,18 +244,34 @@ class _ContextAwareProviderConfig(dict):
         super().__init__(backing)
         self._backing = backing
 
+    def _override_value(self, key: Any) -> tuple[bool, Any]:
+        override = _NATIVE_SEARCH_OVERRIDE.get()
+        if override is None:
+            return False, None
+        kind, enabled = override
+        if kind == "gemini" and key == "gm_native_search":
+            return True, enabled
+        if kind == "xai" and key == "xai_native_search":
+            return True, enabled
+        if (
+            kind in {"openai_responses", "anthropic", "openrouter"}
+            and key == "custom_extra_body"
+        ):
+            return True, _apply_native_extra_body(
+                self._backing.get("custom_extra_body"), kind, enabled
+            )
+        return False, None
+
     def get(self, key: Any, default: Any = None) -> Any:
-        if key == "gm_native_search":
-            override = _GEMINI_NATIVE_SEARCH_OVERRIDE.get()
-            if override is not None:
-                return override
+        hit, val = self._override_value(key)
+        if hit:
+            return val
         return self._backing.get(key, default)
 
     def __getitem__(self, key: Any) -> Any:
-        if key == "gm_native_search":
-            override = _GEMINI_NATIVE_SEARCH_OVERRIDE.get()
-            if override is not None:
-                return override
+        hit, val = self._override_value(key)
+        if hit:
+            return val
         return self._backing[key]
 
     def __setitem__(self, key: Any, value: Any) -> None:
@@ -142,20 +283,22 @@ class _ContextAwareProviderConfig(dict):
         super().__delitem__(key)
 
     def __contains__(self, key: object) -> bool:
-        if (
-            key == "gm_native_search"
-            and _GEMINI_NATIVE_SEARCH_OVERRIDE.get() is not None
-        ):
+        hit, _ = self._override_value(key)
+        if hit:
             return True
         return key in self._backing
 
 
 @contextlib.contextmanager
-def gemini_native_search_override(
+def native_search_override(
     provider: Any, enabled: bool | None
 ) -> Iterator[None]:
-    """Scope a concurrency-safe ``gm_native_search`` override onto ``provider``."""
-    if enabled is None or not is_gemini_provider(provider):
+    """Scope a concurrency-safe native search override onto an AstrBot provider."""
+    if enabled is None:
+        yield
+        return
+    kind = detect_native_search_kind(provider)
+    if kind is None:
         yield
         return
     cfg = getattr(provider, "provider_config", None)
@@ -172,11 +315,14 @@ def gemini_native_search_override(
             )
             yield
             return
-    token = _GEMINI_NATIVE_SEARCH_OVERRIDE.set(bool(enabled))
+    token = _NATIVE_SEARCH_OVERRIDE.set((kind, bool(enabled)))
     try:
         yield
     finally:
-        _GEMINI_NATIVE_SEARCH_OVERRIDE.reset(token)
+        _NATIVE_SEARCH_OVERRIDE.reset(token)
+
+
+gemini_native_search_override = native_search_override
 
 
 def is_search_command(message: str) -> bool:
@@ -262,6 +408,7 @@ class WebSearchBridge:
         self._context = context
         self._enabled = bool(enabled)
         prov = (provider or "astrbot").strip().lower()
+        prov = _PROVIDER_ALIASES.get(prov, prov)
         self._provider = prov if prov in SUPPORTED_PROVIDERS else "astrbot"
         self._api_key = (api_key or "").strip()
         self._endpoint = (endpoint or "").strip().rstrip("/")
@@ -283,7 +430,7 @@ class WebSearchBridge:
 
     @property
     def is_native_mode(self) -> bool:
-        return self._provider == "gemini_native"
+        return self._provider == "native"
 
     def _read_astrbot_config(self) -> Any:
         if self._context is None:
@@ -444,9 +591,42 @@ class WebSearchBridge:
         chosen_model = (model or _DEFAULT_GEMINI_SEARCH_MODEL).strip()
         return f"{cleaned}/v1beta/models/{chosen_model}:generateContent"
 
+    def _has_native_capable_provider(self) -> bool:
+        if self._context is not None:
+            if self._chat_provider_id:
+                get_by_id = getattr(self._context, "get_provider_by_id", None)
+                if callable(get_by_id):
+                    try:
+                        prov = get_by_id(self._chat_provider_id)
+                        if detect_native_search_kind(prov) is not None:
+                            return True
+                    except Exception:
+                        pass
+            get_all = getattr(self._context, "get_all_providers", None)
+            if callable(get_all):
+                try:
+                    for prov in get_all() or []:
+                        if detect_native_search_kind(prov) is not None:
+                            return True
+                except Exception:
+                    pass
+        cfg = self._read_astrbot_config()
+        sources = (
+            cfg.get("provider_sources")
+            if isinstance(cfg, dict)
+            else getattr(cfg, "get", lambda *_: None)("provider_sources")
+        )
+        if isinstance(sources, list):
+            for src in sources:
+                if not isinstance(src, dict) or src.get("enable") is False:
+                    continue
+                if detect_native_search_kind_from_dict(src) is not None:
+                    return True
+        return False
+
     def _resolve_backend(self) -> tuple[str, list[str], str]:
         """Resolve `(effective_provider, api_keys, endpoint)`."""
-        if self._provider in {"gemini_native", "gemini_search"}:
+        if self._provider in {"native", "gemini_search"}:
             keys, endpoint, _, _ = self._resolve_gemini_backend()
             return self._provider, keys, endpoint
 
@@ -472,7 +652,9 @@ class WebSearchBridge:
         """Return True only when enabled AND backend credentials/endpoint are ready."""
         if not self._enabled:
             return False
-        if self._provider == "gemini_native":
+        if self._provider == "native":
+            if self._has_native_capable_provider():
+                return True
             keys, _, _, found_provider = self._resolve_gemini_backend()
             return found_provider or bool(keys)
         if self._provider == "gemini_search":
@@ -504,7 +686,7 @@ class WebSearchBridge:
         cleaned_query = " ".join((query or "").split())[:_MAX_QUERY_CHARS]
         if not cleaned_query:
             return []
-        if self._provider in {"gemini_search", "gemini_native"}:
+        if self._provider in {"gemini_search", "native"}:
             keys, endpoint, model, _ = self._resolve_gemini_backend()
             if not keys:
                 raise RuntimeError("search_api_key_missing:gemini_search")

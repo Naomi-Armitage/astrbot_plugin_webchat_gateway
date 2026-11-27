@@ -683,9 +683,11 @@ class ConfigView:
             str(_get(raw_web_search, "provider") or "astrbot").strip().lower()
             or "astrbot"
         )
+        if web_search_provider == "gemini_native":
+            web_search_provider = "native"
         if web_search_provider not in {
             "astrbot",
-            "gemini_native",
+            "native",
             "gemini_search",
             "tavily",
             "bocha",

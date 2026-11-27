@@ -557,7 +557,7 @@ FIELDS: tuple[SettingField, ...] = (
         restart_required=False,
         options=(
             "astrbot",
-            "gemini_native",
+            "native",
             "gemini_search",
             "tavily",
             "bocha",
@@ -569,7 +569,7 @@ FIELDS: tuple[SettingField, ...] = (
             "searxng",
         ),
         hint=(
-            "gemini_native = 免外部 Key 按次开 Gemini 原生联网（非 Gemini 时自动回退 gemini_search）；"
+            "native = 免外部 Key 自动按当前模型切换原生联网（Gemini/GPT Responses/Claude/xAI/OpenRouter，其余自动回退 gemini_search）；"
             "gemini_search = 免外部 Key 用 Gemini Google Search 前置检索（支持所有模型）；"
             "astrbot = 复用 AstrBot 全局已配搜索后端与密钥；"
             "也可选择独立引擎（tavily/bocha/brave/exa/firecrawl/baidu_ai_search/serpapi/searxng）。"
@@ -582,7 +582,7 @@ FIELDS: tuple[SettingField, ...] = (
         label="搜索引擎 API Key",
         secret=True,
         restart_required=False,
-        hint="astrbot / gemini_native / gemini_search 留空可自动复用 AstrBot 密钥；searxng 无需填写。",
+        hint="astrbot / native / gemini_search 留空可自动复用 AstrBot 密钥；searxng 无需填写。",
     ),
     SettingField(
         key="web_search.endpoint",
@@ -590,7 +590,7 @@ FIELDS: tuple[SettingField, ...] = (
         type="string",
         label="自定义搜索地址",
         restart_required=False,
-        hint="searxng 必填（如 https://searx.example.com）；gemini_search 留空自动复用 AstrBot Gemini 源地址；其它引擎留空走官方地址。",
+        hint="searxng 必填（如 https://searx.example.com）；gemini_search / native 回退留空自动复用 AstrBot Gemini 源地址；其它引擎留空走官方地址。",
     ),
     SettingField(
         key="web_search.model",
@@ -598,7 +598,7 @@ FIELDS: tuple[SettingField, ...] = (
         type="string",
         label="Gemini 检索模型(可选)",
         restart_required=False,
-        hint="仅 gemini_search（及 gemini_native 回退）使用，留空自动复用 AstrBot 已配 Gemini 模型。",
+        hint="仅 gemini_search（及 native 回退）使用，留空自动复用 AstrBot 已配 Gemini 模型。",
     ),
     SettingField(
         key="web_search.trigger_mode",

@@ -14,8 +14,10 @@ from astrbot_plugin_webchat_gateway.core.settings_schema import FIELDS, validate
 from astrbot_plugin_webchat_gateway.core.web_search_bridge import (
     SearchResult,
     WebSearchBridge,
+    detect_native_search_kind,
     gemini_native_search_override,
     is_search_command,
+    native_search_override,
     strip_search_prefix,
 )
 from astrbot_plugin_webchat_gateway.handlers.chat_common import _parse_payload
@@ -376,12 +378,15 @@ def test_config_schema_payload_and_site_endpoint() -> None:
     assert len(ws_fields) == 8
     assert all(not f.restart_required for f in ws_fields)
 
-    _, validated_provider = validate("web_search.provider", "gemini_native")
-    assert validated_provider == "gemini_native"
+    _, validated_provider = validate("web_search.provider", "native")
+    assert validated_provider == "native"
     _, validated_provider_search = validate("web_search.provider", "gemini_search")
     assert validated_provider_search == "gemini_search"
     _, validated_mode = validate("web_search.trigger_mode", "manual")
     assert validated_mode == "manual"
+
+    cfg_alias = ConfigView.from_raw({"web_search": {"provider": "gemini_native"}})
+    assert cfg_alias.web_search.provider == "native"
 
     parsed = _parse_payload(
         {"message": "hi", "web_search": True}, max_attachments=4
@@ -704,3 +709,127 @@ async def test_gemini_native_falls_back_to_gemini_search_on_non_gemini_provider(
     assert reply == "gpt-ok"
     assert len(gpt_prov.calls) == 1
     assert "https://go.dev/dl/" in str(gpt_prov.calls[0].get("system_prompt") or "")
+
+
+@pytest.mark.asyncio
+async def test_native_mode_auto_adapts_gpt_responses_claude_xai_and_openrouter() -> None:
+    class _ConfigurableProvider:
+        def __init__(self, provider_config: dict[str, Any]) -> None:
+            self.provider_config = dict(provider_config)
+            self.observed: list[dict[str, Any]] = []
+
+        async def text_chat(self, **kwargs: Any) -> Any:
+            await asyncio.sleep(0.005)
+            self.observed.append(
+                {
+                    "custom_extra_body": self.provider_config.get("custom_extra_body"),
+                    "xai_native_search": self.provider_config.get("xai_native_search"),
+                    "gm_native_search": self.provider_config.get("gm_native_search"),
+                }
+            )
+            return type("_Resp", (), {"completion_text": "native-ok"})()
+
+    # 1) OpenAI Responses (e.g. kml/gpt-6.2-sol): preserves existing extra_body keys,
+    # injects {"type": "web_search"} when ON, strips it when explicitly OFF.
+    gpt_resp = _ConfigurableProvider(
+        {
+            "provider": "openai",
+            "type": "openai_responses",
+            "custom_extra_body": {
+                "reasoning": {"effort": "high"},
+                "tools": [{"type": "web_search"}],
+            },
+        }
+    )
+    assert detect_native_search_kind(gpt_resp) == "openai_responses"
+    ctx_gpt = _StubGeminiContext(
+        providers_by_id={"kml/gpt-6.2-sol": gpt_resp},
+        default_provider_id="kml/gpt-6.2-sol",
+    )
+    ws_gpt = WebSearchBridge(
+        ctx_gpt,
+        enabled=True,
+        provider="native",
+        chat_provider_id="kml/gpt-6.2-sol",
+        trigger_mode="manual",
+    )
+    assert ws_gpt.enabled is True
+    bridge_gpt = LlmBridge(
+        ctx_gpt,
+        history_turns=2,
+        persona_id="",
+        chat_provider_id="kml/gpt-6.2-sol",
+        web_search_bridge=ws_gpt,
+    )
+    await asyncio.gather(
+        bridge_gpt.generate_reply(
+            token_name="t1", session_id="s1", username="u", message="news", web_search=True
+        ),
+        bridge_gpt.generate_reply(
+            token_name="t1", session_id="s2", username="u", message="hi", web_search=False
+        ),
+    )
+    bodies = [obs["custom_extra_body"] for obs in gpt_resp.observed]
+    assert {"reasoning": {"effort": "high"}, "tools": [{"type": "web_search"}]} in bodies
+    assert {"reasoning": {"effort": "high"}} in bodies
+    # Underlying config remains untouched after both tasks finish.
+    assert gpt_resp.provider_config["custom_extra_body"] == {
+        "reasoning": {"effort": "high"},
+        "tools": [{"type": "web_search"}],
+    }
+
+    # 2) Anthropic Claude: injects web_search_20250305 when ON, strips when OFF.
+    claude = _ConfigurableProvider(
+        {
+            "provider": "anthropic",
+            "type": "anthropic_chat_completion",
+            "custom_extra_body": {},
+        }
+    )
+    assert detect_native_search_kind(claude) == "anthropic"
+    with native_search_override(claude, True):
+        eb_on = claude.provider_config.get("custom_extra_body")
+        assert eb_on == {
+            "tools": [
+                {
+                    "type": "web_search_20250305",
+                    "name": "web_search",
+                    "max_uses": 5,
+                }
+            ]
+        }
+    assert claude.provider_config.get("custom_extra_body") == {}
+
+    # 3) xAI Grok native vs xAI via OpenAI Responses.
+    xai_chat = _ConfigurableProvider(
+        {"provider": "xai", "type": "xai_chat_completion", "xai_native_search": False}
+    )
+    assert detect_native_search_kind(xai_chat) == "xai"
+    with native_search_override(xai_chat, True):
+        assert xai_chat.provider_config.get("xai_native_search") is True
+    assert xai_chat.provider_config.get("xai_native_search") is False
+
+    xai_resp = _ConfigurableProvider(
+        {"provider": "xai", "type": "openai_responses", "custom_extra_body": {}}
+    )
+    assert detect_native_search_kind(xai_resp) == "openai_responses"
+    with native_search_override(xai_resp, True):
+        assert xai_resp.provider_config.get("custom_extra_body") == {
+            "tools": [{"type": "web_search"}]
+        }
+
+    # 4) OpenRouter: injects/strips {"id": "web"} in plugins.
+    openrouter = _ConfigurableProvider(
+        {
+            "provider": "openrouter",
+            "type": "openrouter_chat_completion",
+            "api_base": "https://openrouter.ai/api/v1",
+            "custom_extra_body": {},
+        }
+    )
+    assert detect_native_search_kind(openrouter) == "openrouter"
+    with native_search_override(openrouter, True):
+        assert openrouter.provider_config.get("custom_extra_body") == {
+            "plugins": [{"id": "web"}]
+        }
+    assert openrouter.provider_config.get("custom_extra_body") == {}

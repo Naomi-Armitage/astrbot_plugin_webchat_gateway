@@ -17,8 +17,8 @@ from typing import TYPE_CHECKING, AsyncIterator, Sequence
 from astrbot.api import logger
 
 from .web_search_bridge import (
-    gemini_native_search_override,
-    is_gemini_provider,
+    detect_native_search_kind,
+    native_search_override,
 )
 
 if TYPE_CHECKING:
@@ -446,7 +446,10 @@ class LlmBridge:
                 contexts=contexts,
             )
 
-        if bridge.is_native_mode and is_gemini_provider(provider):
+        native_kind = (
+            detect_native_search_kind(provider) if bridge.is_native_mode else None
+        )
+        if native_kind is not None:
             prompt_override, query = await bridge.decide_search_turn(
                 message=message,
                 explicit_flag=web_search,
@@ -454,7 +457,8 @@ class LlmBridge:
             )
             if query:
                 logger.info(
-                    "[WebChatGateway] gemini_native search armed query=%r",
+                    "[WebChatGateway] native search armed kind=%s query=%r",
+                    native_kind,
                     query[:80],
                 )
                 effective_prompt = (
@@ -554,7 +558,7 @@ class LlmBridge:
         (
             effective_prompt,
             effective_system_prompt,
-            native_search_override,
+            native_search_flag,
         ) = await self._apply_web_search(
             unified_origin=unified_origin,
             provider=provider,
@@ -576,7 +580,7 @@ class LlmBridge:
         if image_urls:
             kwargs["image_urls"] = image_urls
         try:
-            with gemini_native_search_override(provider, native_search_override):
+            with native_search_override(provider, native_search_flag):
                 resp = await provider.text_chat(**kwargs)
         except EmptyModelOutputError as exc:
             raise RuntimeError("empty_reply") from exc
@@ -641,7 +645,7 @@ class LlmBridge:
             (
                 effective_prompt,
                 effective_system_prompt,
-                native_search_override,
+                native_search_flag,
             ) = await self._apply_web_search(
                 unified_origin=unified_origin,
                 provider=provider,
@@ -667,15 +671,15 @@ class LlmBridge:
             if image_urls:
                 stream_kwargs["image_urls"] = image_urls
             try:
-                # Scope `gemini_native_search_override` around each `__anext__()`
+                # Scope `native_search_override` around each `__anext__()`
                 # rather than across `yield text`, because the outer timeout
                 # loop drives `_runner` via per-chunk `asyncio.wait_for` tasks
                 # (each with its own `Context`).
                 stream_iter = provider.text_chat_stream(**stream_kwargs).__aiter__()
                 try:
                     while True:
-                        with gemini_native_search_override(
-                            provider, native_search_override
+                        with native_search_override(
+                            provider, native_search_flag
                         ):
                             try:
                                 chunk = await stream_iter.__anext__()
