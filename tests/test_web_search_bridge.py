@@ -13,7 +13,6 @@ from astrbot_plugin_webchat_gateway.core.settings_schema import FIELDS
 from astrbot_plugin_webchat_gateway.core.web_search_bridge import (
     SearchResult,
     WebSearchBridge,
-    WebSearchOutcome,
     is_search_command,
     strip_search_prefix,
 )
