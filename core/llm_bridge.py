@@ -16,6 +16,11 @@ from typing import TYPE_CHECKING, AsyncIterator, Sequence
 
 from astrbot.api import logger
 
+from .web_search_bridge import (
+    gemini_native_search_override,
+    is_gemini_provider,
+)
+
 if TYPE_CHECKING:
     from .web_search_bridge import WebSearchBridge
 
@@ -423,15 +428,16 @@ class LlmBridge:
         self,
         *,
         unified_origin: str,
+        provider: object,
         message: str,
         contexts: list[dict],
         system_prompt: str | None,
         web_search: bool | None,
-    ) -> tuple[str, str | None]:
-        """Run plugin-side Pre-Search if active and merge results into system_prompt."""
+    ) -> tuple[str, str | None, bool | None]:
+        """Run plugin-side Pre-Search or resolve native Gemini search override."""
         bridge = self._web_search_bridge
         if bridge is None:
-            return message, system_prompt
+            return message, system_prompt, None
 
         async def _rewrite(raw_msg: str) -> str | None:
             return await self._plan_web_search_query(
@@ -439,6 +445,25 @@ class LlmBridge:
                 message=raw_msg,
                 contexts=contexts,
             )
+
+        if bridge.is_native_mode and is_gemini_provider(provider):
+            prompt_override, query = await bridge.decide_search_turn(
+                message=message,
+                explicit_flag=web_search,
+                query_rewriter=_rewrite,
+            )
+            if query:
+                logger.info(
+                    "[WebChatGateway] gemini_native search armed query=%r",
+                    query[:80],
+                )
+                effective_prompt = (
+                    prompt_override if prompt_override is not None else message
+                )
+                return effective_prompt, system_prompt, True
+            if web_search is False:
+                return message, system_prompt, False
+            return message, system_prompt, None
 
         prompt_override, search_block, outcome = await bridge.resolve_search_prompt(
             message=message,
@@ -461,7 +486,7 @@ class LlmBridge:
             )
         else:
             effective_system = system_prompt
-        return effective_prompt, effective_system
+        return effective_prompt, effective_system, None
 
     async def generate_reply(
         self,
@@ -526,8 +551,13 @@ class LlmBridge:
             )
 
         contexts = await self._history_contexts(unified_origin, cid)
-        effective_prompt, effective_system_prompt = await self._apply_web_search(
+        (
+            effective_prompt,
+            effective_system_prompt,
+            native_search_override,
+        ) = await self._apply_web_search(
             unified_origin=unified_origin,
+            provider=provider,
             message=message,
             contexts=contexts,
             system_prompt=system_prompt,
@@ -546,7 +576,8 @@ class LlmBridge:
         if image_urls:
             kwargs["image_urls"] = image_urls
         try:
-            resp = await provider.text_chat(**kwargs)
+            with gemini_native_search_override(provider, native_search_override):
+                resp = await provider.text_chat(**kwargs)
         except EmptyModelOutputError as exc:
             raise RuntimeError("empty_reply") from exc
         # `provider.text_chat` may raise EmptyModelOutputError directly (some
@@ -607,8 +638,13 @@ class LlmBridge:
                 )
 
             contexts = await self._history_contexts(unified_origin, cid)
-            effective_prompt, effective_system_prompt = await self._apply_web_search(
+            (
+                effective_prompt,
+                effective_system_prompt,
+                native_search_override,
+            ) = await self._apply_web_search(
                 unified_origin=unified_origin,
+                provider=provider,
                 message=message,
                 contexts=contexts,
                 system_prompt=system_prompt,
@@ -631,22 +667,42 @@ class LlmBridge:
             if image_urls:
                 stream_kwargs["image_urls"] = image_urls
             try:
-                async for chunk in provider.text_chat_stream(**stream_kwargs):
-                    # AstrBot providers yield two kinds of LLMResponse:
-                    #   is_chunk=True  → per-token delta; chunk.completion_text is
-                    #                    the new text since the last yield (Anthropic
-                    #                    sets it directly; OpenAI/Gemini set it via
-                    #                    result_chain — the property reads through
-                    #                    transparently).
-                    #   is_chunk=False → final assembled response; emitted once at
-                    #                    the end. Skip it (we already accumulated).
-                    if not getattr(chunk, "is_chunk", False):
-                        continue
-                    text = chunk.completion_text or ""
-                    if not text:
-                        continue
-                    collected.append(text)
-                    yield text
+                # Scope `gemini_native_search_override` around each `__anext__()`
+                # rather than across `yield text`, because the outer timeout
+                # loop drives `_runner` via per-chunk `asyncio.wait_for` tasks
+                # (each with its own `Context`).
+                stream_iter = provider.text_chat_stream(**stream_kwargs).__aiter__()
+                try:
+                    while True:
+                        with gemini_native_search_override(
+                            provider, native_search_override
+                        ):
+                            try:
+                                chunk = await stream_iter.__anext__()
+                            except StopAsyncIteration:
+                                break
+                        # AstrBot providers yield two kinds of LLMResponse:
+                        #   is_chunk=True  → per-token delta; chunk.completion_text is
+                        #                    the new text since the last yield (Anthropic
+                        #                    sets it directly; OpenAI/Gemini set it via
+                        #                    result_chain — the property reads through
+                        #                    transparently).
+                        #   is_chunk=False → final assembled response; emitted once at
+                        #                    the end. Skip it (we already accumulated).
+                        if not getattr(chunk, "is_chunk", False):
+                            continue
+                        text = chunk.completion_text or ""
+                        if not text:
+                            continue
+                        collected.append(text)
+                        yield text
+                finally:
+                    aclose = getattr(stream_iter, "aclose", None)
+                    if callable(aclose):
+                        try:
+                            await aclose()
+                        except Exception:
+                            pass
             except EmptyModelOutputError as exc:
                 # Upstream returned finish_reason=stop with zero tokens. Same
                 # user-visible outcome as our `if not full: empty_reply` guard

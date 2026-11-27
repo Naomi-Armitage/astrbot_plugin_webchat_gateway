@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -9,10 +10,11 @@ import pytest
 
 from astrbot_plugin_webchat_gateway.core.config import ConfigView
 from astrbot_plugin_webchat_gateway.core.llm_bridge import LlmBridge
-from astrbot_plugin_webchat_gateway.core.settings_schema import FIELDS
+from astrbot_plugin_webchat_gateway.core.settings_schema import FIELDS, validate
 from astrbot_plugin_webchat_gateway.core.web_search_bridge import (
     SearchResult,
     WebSearchBridge,
+    gemini_native_search_override,
     is_search_command,
     strip_search_prefix,
 )
@@ -371,8 +373,15 @@ def test_config_schema_payload_and_site_endpoint() -> None:
     assert cfg.web_search.timeout_seconds == 3
 
     ws_fields = [f for f in FIELDS if f.key.startswith("web_search.")]
-    assert len(ws_fields) == 7
+    assert len(ws_fields) == 8
     assert all(not f.restart_required for f in ws_fields)
+
+    _, validated_provider = validate("web_search.provider", "gemini_native")
+    assert validated_provider == "gemini_native"
+    _, validated_provider_search = validate("web_search.provider", "gemini_search")
+    assert validated_provider_search == "gemini_search"
+    _, validated_mode = validate("web_search.trigger_mode", "manual")
+    assert validated_mode == "manual"
 
     parsed = _parse_payload(
         {"message": "hi", "web_search": True}, max_attachments=4
@@ -420,3 +429,278 @@ async def test_site_endpoint_exposes_live_web_search_state() -> None:
     resp2 = await handlers["get_site"](_FakeReq())  # type: ignore[arg-type]
     body2 = json.loads(resp2.text or "{}")
     assert body2["web_search"]["enabled"] is False
+
+
+class _StubGeminiProvider:
+    def __init__(
+        self,
+        *,
+        api_base: str = "https://api.example.com",
+        keys: list[str] | None = None,
+        model: str = "gemini-4-neon",
+        gm_native_search: bool = False,
+    ) -> None:
+        self.provider_config: dict[str, Any] = {
+            "provider": "google",
+            "type": "googlegenai_chat_completion",
+            "api_base": api_base,
+            "key": list(keys) if keys is not None else ["gk-test"],
+            "model": model,
+            "gm_native_search": gm_native_search,
+        }
+        self.seen_native_flags: list[bool] = []
+        self.seen_prompts: list[str] = []
+
+    def get_model(self) -> str:
+        return str(self.provider_config.get("model") or "")
+
+    async def text_chat(self, **kwargs: Any) -> Any:
+        await asyncio.sleep(0.01)
+        self.seen_native_flags.append(
+            bool(self.provider_config.get("gm_native_search", False))
+        )
+        self.seen_prompts.append(str(kwargs.get("prompt") or ""))
+        return type("_Resp", (), {"completion_text": "ok"})()
+
+    async def text_chat_stream(self, **kwargs: Any):
+        await asyncio.sleep(0.01)
+        self.seen_native_flags.append(
+            bool(self.provider_config.get("gm_native_search", False))
+        )
+        self.seen_prompts.append(str(kwargs.get("prompt") or ""))
+        yield type("_Chunk", (), {"is_chunk": True, "completion_text": "stream-ok"})()
+
+
+class _StubGeminiContext(_StubAstrBotContext):
+    def __init__(
+        self,
+        *,
+        providers_by_id: dict[str, Any] | None = None,
+        raw_config: dict[str, Any] | None = None,
+        default_provider_id: str = "google_gemini/gemini-4-neon",
+    ) -> None:
+        self._providers_by_id = providers_by_id or {}
+        self._raw_config = raw_config or {}
+        self._default_provider_id = default_provider_id
+        first = self._providers_by_id.get(default_provider_id)
+        super().__init__(provider=first)
+
+    def get_config(self) -> dict[str, Any]:
+        return dict(self._raw_config)
+
+    def get_provider_by_id(self, pid: str) -> Any:
+        return self._providers_by_id.get(pid)
+
+    def get_all_providers(self) -> list[Any]:
+        return list(self._providers_by_id.values())
+
+    async def get_current_chat_provider_id(self, umo: str) -> str:
+        return self._default_provider_id
+
+
+def test_gemini_search_auto_discovers_credentials_and_builds_url() -> None:
+    gemini_prov = _StubGeminiProvider(
+        api_base="https://api.frieslink.com",
+        keys=["gk-auto-1"],
+        model="gemini-4-neon",
+    )
+    ctx = _StubGeminiContext(
+        providers_by_id={"google_gemini/gemini-4-neon": gemini_prov}
+    )
+    bridge = WebSearchBridge(
+        ctx,
+        enabled=True,
+        provider="gemini_search",
+        chat_provider_id="google_gemini/gemini-4-neon",
+    )
+    assert bridge.enabled is True
+    keys, endpoint, model, found = bridge._resolve_gemini_backend()
+    assert keys == ["gk-auto-1"]
+    assert endpoint == "https://api.frieslink.com"
+    assert model == "gemini-4-neon"
+    assert found is True
+    assert (
+        WebSearchBridge._build_gemini_generate_url(endpoint, model)
+        == "https://api.frieslink.com/v1beta/models/gemini-4-neon:generateContent"
+    )
+    assert (
+        WebSearchBridge._build_gemini_generate_url(
+            "https://api.frieslink.com/v1beta", "gemini-4-argon"
+        )
+        == "https://api.frieslink.com/v1beta/models/gemini-4-argon:generateContent"
+    )
+    direct = "https://proxy.example/v1beta/models/custom:generateContent"
+    assert WebSearchBridge._build_gemini_generate_url(direct, "ignored") == direct
+
+
+def test_gemini_search_parses_summary_chunks_and_skips_thoughts() -> None:
+    bridge = WebSearchBridge(
+        None,
+        enabled=True,
+        provider="gemini_search",
+        api_key="gk-1",
+        max_results=3,
+    )
+    payload = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {"text": "internal thought", "thought": True},
+                        {"text": "Latest Go is Go 1.27.4 released Nov 10, 2026."},
+                    ]
+                },
+                "groundingMetadata": {
+                    "groundingChunks": [
+                        {"web": {"title": "Go Downloads", "uri": "https://go.dev/dl/"}},
+                        {"web": {"title": "Go Downloads Dup", "uri": "https://go.dev/dl/"}},
+                        {"web": {"title": "Go Releases", "uri": "https://go.dev/doc/devel/release"}},
+                        {"web": {"title": "Extra", "uri": "https://example.com/extra"}},
+                    ],
+                    "groundingSupports": [
+                        {
+                            "segment": {"text": "Go 1.27.4 is the latest stable release."},
+                            "groundingChunkIndices": [0, 2],
+                        }
+                    ],
+                },
+            }
+        ]
+    }
+    results = bridge._parse_gemini_search_results(payload)
+    assert len(results) == 3
+    assert results[0].title == "Google Search Grounded Summary"
+    assert "Go 1.27.4" in results[0].snippet
+    assert "internal thought" not in results[0].snippet
+    assert results[1].url == "https://go.dev/dl/"
+    assert "Go 1.27.4" in results[1].snippet
+    assert results[2].url == "https://go.dev/doc/devel/release"
+
+
+@pytest.mark.asyncio
+async def test_gemini_native_mode_toggles_per_task_without_race() -> None:
+    gemini_prov = _StubGeminiProvider(gm_native_search=False)
+    ctx = _StubGeminiContext(
+        providers_by_id={"google_gemini/gemini-4-neon": gemini_prov}
+    )
+    ws = WebSearchBridge(
+        ctx,
+        enabled=True,
+        provider="gemini_native",
+        chat_provider_id="google_gemini/gemini-4-neon",
+        trigger_mode="manual",
+    )
+    assert ws.enabled is True
+    bridge = LlmBridge(
+        ctx,
+        history_turns=2,
+        persona_id="",
+        chat_provider_id="google_gemini/gemini-4-neon",
+        web_search_bridge=ws,
+    )
+
+    async def _run_on() -> str:
+        return await bridge.generate_reply(
+            token_name="t1",
+            session_id="s1",
+            username="u",
+            message="/search latest go version",
+            web_search=True,
+        )
+
+    async def _run_off() -> str:
+        return await bridge.generate_reply(
+            token_name="t1",
+            session_id="s2",
+            username="u",
+            message="hello",
+            web_search=False,
+        )
+
+    r1, r2 = await asyncio.gather(_run_on(), _run_off())
+    assert r1 == "ok" and r2 == "ok"
+    # One task saw True, the other saw False, and the underlying default stays False.
+    assert sorted(gemini_prov.seen_native_flags) == [False, True]
+    assert "latest go version" in gemini_prov.seen_prompts
+    assert gemini_prov.provider_config.get("gm_native_search") is False
+
+    # Also verify streaming path scopes ContextVar across yields.
+    gemini_prov.seen_native_flags.clear()
+    chunks = [
+        c
+        async for c in bridge.generate_reply_stream(
+            token_name="t1",
+            session_id="s3",
+            username="u",
+            message="latest rust version",
+            web_search=True,
+        )
+    ]
+    assert chunks == ["stream-ok"]
+    assert gemini_prov.seen_native_flags == [True]
+    assert gemini_prov.provider_config.get("gm_native_search") is False
+
+    # Explicitly overriding to False masks even a globally enabled gm_native_search.
+    gemini_prov.provider_config["gm_native_search"] = True
+    with gemini_native_search_override(gemini_prov, False):
+        assert gemini_prov.provider_config.get("gm_native_search") is False
+    assert gemini_prov.provider_config.get("gm_native_search") is True
+
+
+@pytest.mark.asyncio
+async def test_gemini_native_falls_back_to_gemini_search_on_non_gemini_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _StubOpenAIProvider:
+        provider_config = {"provider": "openai", "type": "openai_chat_completion"}
+
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        async def text_chat(self, **kwargs: Any) -> Any:
+            self.calls.append(kwargs)
+            return type("_Resp", (), {"completion_text": "gpt-ok"})()
+
+    gpt_prov = _StubOpenAIProvider()
+    gemini_prov = _StubGeminiProvider(keys=["gk-fallback"], model="gemini-4-neon")
+    ctx = _StubGeminiContext(
+        providers_by_id={
+            "kml/gpt-6.2-sol": gpt_prov,
+            "google_gemini/gemini-4-neon": gemini_prov,
+        },
+        default_provider_id="kml/gpt-6.2-sol",
+    )
+    ws = WebSearchBridge(
+        ctx,
+        enabled=True,
+        provider="gemini_native",
+        chat_provider_id="kml/gpt-6.2-sol",
+        trigger_mode="manual",
+    )
+    assert ws.enabled is True
+
+    async def _fake_search_gemini(
+        self, *, query: str, keys: list[str], endpoint: str, model: str
+    ) -> list[SearchResult]:
+        assert keys == ["gk-fallback"]
+        assert model == "gemini-4-neon"
+        return [SearchResult(title="Go", url="https://go.dev/dl/", snippet="Go 1.27.4")]
+
+    monkeypatch.setattr(WebSearchBridge, "_search_gemini", _fake_search_gemini)
+    bridge = LlmBridge(
+        ctx,
+        history_turns=2,
+        persona_id="",
+        chat_provider_id="kml/gpt-6.2-sol",
+        web_search_bridge=ws,
+    )
+    reply = await bridge.generate_reply(
+        token_name="t1",
+        session_id="s1",
+        username="u",
+        message="latest go version",
+        web_search=True,
+    )
+    assert reply == "gpt-ok"
+    assert len(gpt_prov.calls) == 1
+    assert "https://go.dev/dl/" in str(gpt_prov.calls[0].get("system_prompt") or "")

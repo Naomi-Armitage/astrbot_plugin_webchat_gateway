@@ -208,6 +208,7 @@ class WebSearchConfig:
     provider: str
     api_key: str
     endpoint: str
+    model: str
     trigger_mode: Literal["manual", "always", "auto"]
     max_results: int
     timeout_seconds: int
@@ -684,6 +685,8 @@ class ConfigView:
         )
         if web_search_provider not in {
             "astrbot",
+            "gemini_native",
+            "gemini_search",
             "tavily",
             "bocha",
             "brave",
@@ -702,6 +705,7 @@ class ConfigView:
         web_search_endpoint = str(
             _get(raw_web_search, "endpoint") or ""
         ).strip().rstrip("/")
+        web_search_model = str(_get(raw_web_search, "model") or "").strip()
         web_search_trigger_mode = (
             str(_get(raw_web_search, "trigger_mode") or "manual").strip().lower()
             or "manual"
@@ -800,6 +804,7 @@ class ConfigView:
                 provider=web_search_provider,
                 api_key=web_search_api_key,
                 endpoint=web_search_endpoint,
+                model=web_search_model,
                 trigger_mode=web_search_trigger_mode,
                 max_results=web_search_max_results,
                 timeout_seconds=web_search_timeout,

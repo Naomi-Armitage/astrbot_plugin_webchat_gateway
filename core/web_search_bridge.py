@@ -6,20 +6,31 @@ never carries `tools` / `func_tool`, this works uniformly across OpenAI,
 Anthropic, and Google/Gemini providers — even behind upstream gateways
 that block `tools` or `googleSearch` payloads.
 
-Supports reusing AstrBot's own configured web search backend
-(`provider="astrbot"`) as well as standalone search providers
-(Tavily, Bocha, Brave, Exa, Firecrawl, Baidu AI Search, SerpAPI,
-SearXNG).
+Also supports zero-external-key Gemini modes:
+  * `provider="gemini_native"`: toggles AstrBot's native Gemini
+    `gm_native_search` (`googleSearch`) per-turn via a concurrency-safe
+    `ContextVar` proxy when chatting on a Gemini provider, falling back to
+    `gemini_search` pre-search when the active chat provider is non-Gemini.
+  * `provider="gemini_search"`: calls Gemini's `:generateContent` endpoint
+    with `tools: [{"googleSearch": {}}]` (auto-reusing AstrBot's configured
+    Gemini credentials/base URL or explicit overrides) and injects grounded
+    results into any chat model.
+
+Also supports reusing AstrBot's own configured web search backend
+(`provider="astrbot"`) as well as standalone search providers (Tavily,
+Bocha, Brave, Exa, Firecrawl, Baidu AI Search, SerpAPI, SearXNG).
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import datetime as _dt
 import json
 import re
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterator
 
 import aiohttp
 
@@ -27,6 +38,8 @@ from astrbot.api import logger
 
 SUPPORTED_PROVIDERS: tuple[str, ...] = (
     "astrbot",
+    "gemini_native",
+    "gemini_search",
     "tavily",
     "bocha",
     "brave",
@@ -61,10 +74,109 @@ _DEFAULT_ENDPOINTS: dict[str, str] = {
     "serpapi": "https://serpapi.com/search.json",
 }
 
+_DEFAULT_GEMINI_API_BASE = "https://generativelanguage.googleapis.com"
+_DEFAULT_GEMINI_SEARCH_MODEL = "gemini-2.5-flash"
+_GEMINI_SEARCH_SYSTEM_INSTRUCTION = (
+    "You are a web search retrieval assistant. Always use Google Search to "
+    "look up the user's query. Respond with concise, factual points including "
+    "concrete dates, versions, and numbers grounded in the retrieved sources. "
+    "Do not fabricate information."
+)
+
 _RETRYABLE_HTTP_STATUSES = frozenset({401, 403, 429, 432, 433})
 _MAX_QUERY_CHARS = 300
 _MAX_TITLE_CHARS = 200
 _MAX_SNIPPET_CHARS = 600
+_MAX_GEMINI_SUMMARY_CHARS = 1200
+
+_GEMINI_NATIVE_SEARCH_OVERRIDE: contextvars.ContextVar[bool | None] = (
+    contextvars.ContextVar("wcg_gemini_native_search", default=None)
+)
+
+
+def is_gemini_provider(provider: Any) -> bool:
+    """Return True when ``provider`` looks like an AstrBot Google/Gemini provider."""
+    if provider is None:
+        return False
+    cfg = getattr(provider, "provider_config", None)
+    if isinstance(cfg, dict):
+        ptype = str(cfg.get("type") or "").strip().lower()
+        pvendor = str(cfg.get("provider") or "").strip().lower()
+        if "googlegenai" in ptype or "gemini" in ptype or pvendor == "google":
+            return True
+    cls_name = type(provider).__name__.lower()
+    return "googlegenai" in cls_name or "gemini" in cls_name
+
+
+class _ContextAwareProviderConfig(dict):
+    """Dict proxy applying task-local ``gm_native_search`` overrides safely.
+
+    Other asyncio tasks sharing the same AstrBot provider instance continue
+    reading the unmodified backing configuration dict.
+    """
+
+    def __init__(self, backing: dict[str, Any]) -> None:
+        super().__init__(backing)
+        self._backing = backing
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        if key == "gm_native_search":
+            override = _GEMINI_NATIVE_SEARCH_OVERRIDE.get()
+            if override is not None:
+                return override
+        return self._backing.get(key, default)
+
+    def __getitem__(self, key: Any) -> Any:
+        if key == "gm_native_search":
+            override = _GEMINI_NATIVE_SEARCH_OVERRIDE.get()
+            if override is not None:
+                return override
+        return self._backing[key]
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        self._backing[key] = value
+        super().__setitem__(key, value)
+
+    def __delitem__(self, key: Any) -> None:
+        del self._backing[key]
+        super().__delitem__(key)
+
+    def __contains__(self, key: object) -> bool:
+        if (
+            key == "gm_native_search"
+            and _GEMINI_NATIVE_SEARCH_OVERRIDE.get() is not None
+        ):
+            return True
+        return key in self._backing
+
+
+@contextlib.contextmanager
+def gemini_native_search_override(
+    provider: Any, enabled: bool | None
+) -> Iterator[None]:
+    """Scope a concurrency-safe ``gm_native_search`` override onto ``provider``."""
+    if enabled is None or not is_gemini_provider(provider):
+        yield
+        return
+    cfg = getattr(provider, "provider_config", None)
+    if not isinstance(cfg, dict):
+        yield
+        return
+    if not isinstance(cfg, _ContextAwareProviderConfig):
+        try:
+            provider.provider_config = _ContextAwareProviderConfig(cfg)
+        except Exception:
+            logger.warning(
+                "[WebChatGateway] failed to attach context-aware provider_config proxy",
+                exc_info=True,
+            )
+            yield
+            return
+    token = _GEMINI_NATIVE_SEARCH_OVERRIDE.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _GEMINI_NATIVE_SEARCH_OVERRIDE.reset(token)
 
 
 def is_search_command(message: str) -> bool:
@@ -141,6 +253,8 @@ class WebSearchBridge:
         provider: str = "astrbot",
         api_key: str = "",
         endpoint: str = "",
+        model: str = "",
+        chat_provider_id: str = "",
         trigger_mode: str = "manual",
         max_results: int = 5,
         timeout_seconds: int = 15,
@@ -151,6 +265,8 @@ class WebSearchBridge:
         self._provider = prov if prov in SUPPORTED_PROVIDERS else "astrbot"
         self._api_key = (api_key or "").strip()
         self._endpoint = (endpoint or "").strip().rstrip("/")
+        self._model = (model or "").strip()
+        self._chat_provider_id = (chat_provider_id or "").strip()
         mode = (trigger_mode or "manual").strip().lower()
         self._trigger_mode = mode if mode in SUPPORTED_TRIGGER_MODES else "manual"
         self._max_results = max(1, min(10, int(max_results or 5)))
@@ -165,21 +281,28 @@ class WebSearchBridge:
     def configured_provider(self) -> str:
         return self._provider
 
-    def _read_astrbot_provider_settings(self) -> dict[str, Any]:
+    @property
+    def is_native_mode(self) -> bool:
+        return self._provider == "gemini_native"
+
+    def _read_astrbot_config(self) -> Any:
         if self._context is None:
             return {}
         getter = getattr(self._context, "get_config", None)
         if not callable(getter):
             return {}
         try:
-            cfg = getter()
+            return getter()
         except TypeError:
             try:
-                cfg = getter(umo=None)
+                return getter(umo=None)
             except Exception:
                 return {}
         except Exception:
             return {}
+
+    def _read_astrbot_provider_settings(self) -> dict[str, Any]:
+        cfg = self._read_astrbot_config()
         if isinstance(cfg, dict):
             prov_settings = cfg.get("provider_settings")
             return prov_settings if isinstance(prov_settings, dict) else {}
@@ -189,8 +312,144 @@ class WebSearchBridge:
             return prov_settings if isinstance(prov_settings, dict) else {}
         return {}
 
+    @staticmethod
+    def _extract_gemini_from_provider(provider: Any) -> tuple[list[str], str, str]:
+        if not is_gemini_provider(provider):
+            return [], "", ""
+        cfg = getattr(provider, "provider_config", None)
+        cfg_dict = cfg if isinstance(cfg, dict) else {}
+        keys = _normalize_keys(cfg_dict.get("key"))
+        if not keys:
+            keys = _normalize_keys(getattr(provider, "api_keys", None))
+        if not keys:
+            chosen = getattr(provider, "chosen_api_key", None)
+            if isinstance(chosen, str) and chosen.strip():
+                keys = [chosen.strip()]
+        api_base = str(
+            cfg_dict.get("api_base") or getattr(provider, "api_base", "") or ""
+        ).strip().rstrip("/")
+        model = ""
+        get_model = getattr(provider, "get_model", None)
+        if callable(get_model):
+            try:
+                model = str(get_model() or "").strip()
+            except Exception:
+                model = ""
+        if not model:
+            model = str(cfg_dict.get("model") or "").strip()
+        return keys, api_base, model
+
+    def _discover_astrbot_gemini(self) -> tuple[list[str], str, str, bool]:
+        """Return ``(keys, api_base, model, found_gemini_provider)`` from AstrBot."""
+        found_provider = False
+        candidates: list[Any] = []
+        if self._context is not None:
+            if self._chat_provider_id:
+                get_by_id = getattr(self._context, "get_provider_by_id", None)
+                if callable(get_by_id):
+                    try:
+                        prov = get_by_id(self._chat_provider_id)
+                        if prov is not None:
+                            candidates.append(prov)
+                    except Exception:
+                        pass
+            get_all = getattr(self._context, "get_all_providers", None)
+            if callable(get_all):
+                try:
+                    all_provs = get_all() or []
+                    candidates.extend(all_provs)
+                except Exception:
+                    pass
+
+        for prov in candidates:
+            if is_gemini_provider(prov):
+                found_provider = True
+                keys, api_base, model = self._extract_gemini_from_provider(prov)
+                if keys or api_base or model:
+                    return keys, api_base, model, True
+
+        cfg = self._read_astrbot_config()
+        sources = (
+            cfg.get("provider_sources")
+            if isinstance(cfg, dict)
+            else getattr(cfg, "get", lambda *_: None)("provider_sources")
+        )
+        providers = (
+            cfg.get("provider")
+            if isinstance(cfg, dict)
+            else getattr(cfg, "get", lambda *_: None)("provider")
+        )
+        if isinstance(sources, list):
+            source_by_id: dict[str, dict[str, Any]] = {}
+            for src in sources:
+                if not isinstance(src, dict):
+                    continue
+                if src.get("enable") is False:
+                    continue
+                ptype = str(src.get("type") or "").strip().lower()
+                pvendor = str(src.get("provider") or "").strip().lower()
+                if "googlegenai" in ptype or "gemini" in ptype or pvendor == "google":
+                    sid = str(src.get("id") or "").strip()
+                    if sid:
+                        source_by_id[sid] = src
+                    found_provider = True
+            if source_by_id:
+                chosen_src: dict[str, Any] | None = None
+                chosen_model = ""
+                if isinstance(providers, list):
+                    if self._chat_provider_id:
+                        for p in providers:
+                            if not isinstance(p, dict) or p.get("enable") is False:
+                                continue
+                            if str(p.get("id") or "").strip() == self._chat_provider_id:
+                                sid = str(p.get("provider_source_id") or "").strip()
+                                if sid in source_by_id:
+                                    chosen_src = source_by_id[sid]
+                                    chosen_model = str(p.get("model") or "").strip()
+                                    break
+                    if chosen_src is None:
+                        for p in providers:
+                            if not isinstance(p, dict) or p.get("enable") is False:
+                                continue
+                            sid = str(p.get("provider_source_id") or "").strip()
+                            if sid in source_by_id:
+                                chosen_src = source_by_id[sid]
+                                chosen_model = str(p.get("model") or "").strip()
+                                break
+                if chosen_src is None:
+                    chosen_src = next(iter(source_by_id.values()))
+                keys = _normalize_keys(chosen_src.get("key"))
+                api_base = str(chosen_src.get("api_base") or "").strip().rstrip("/")
+                return keys, api_base, chosen_model, True
+
+        return [], "", "", found_provider
+
+    def _resolve_gemini_backend(self) -> tuple[list[str], str, str, bool]:
+        """Resolve ``(keys, endpoint, model, found_provider)`` for Gemini search."""
+        auto_keys, auto_base, auto_model, found_provider = (
+            self._discover_astrbot_gemini()
+        )
+        keys = [self._api_key] if self._api_key else auto_keys
+        endpoint = self._endpoint or auto_base or _DEFAULT_GEMINI_API_BASE
+        model = self._model or auto_model or _DEFAULT_GEMINI_SEARCH_MODEL
+        return keys, endpoint, model, found_provider
+
+    @staticmethod
+    def _build_gemini_generate_url(endpoint: str, model: str) -> str:
+        cleaned = (endpoint or _DEFAULT_GEMINI_API_BASE).strip().rstrip("/")
+        if ":generateContent" in cleaned:
+            return cleaned
+        if cleaned.endswith("/v1beta"):
+            cleaned = cleaned[: -len("/v1beta")]
+        chosen_model = (model or _DEFAULT_GEMINI_SEARCH_MODEL).strip()
+        return f"{cleaned}/v1beta/models/{chosen_model}:generateContent"
+
     def _resolve_backend(self) -> tuple[str, list[str], str]:
         """Resolve `(effective_provider, api_keys, endpoint)`."""
+        if self._provider in {"gemini_native", "gemini_search"}:
+            keys, endpoint, _, _ = self._resolve_gemini_backend()
+            return self._provider, keys, endpoint
+
         if self._provider == "astrbot":
             prov_settings = self._read_astrbot_provider_settings()
             effective = str(
@@ -213,6 +472,12 @@ class WebSearchBridge:
         """Return True only when enabled AND backend credentials/endpoint are ready."""
         if not self._enabled:
             return False
+        if self._provider == "gemini_native":
+            keys, _, _, found_provider = self._resolve_gemini_backend()
+            return found_provider or bool(keys)
+        if self._provider == "gemini_search":
+            keys, _, _, _ = self._resolve_gemini_backend()
+            return bool(keys)
         effective, keys, endpoint = self._resolve_backend()
         if effective == "searxng":
             return endpoint.startswith(("http://", "https://"))
@@ -239,6 +504,16 @@ class WebSearchBridge:
         cleaned_query = " ".join((query or "").split())[:_MAX_QUERY_CHARS]
         if not cleaned_query:
             return []
+        if self._provider in {"gemini_search", "gemini_native"}:
+            keys, endpoint, model, _ = self._resolve_gemini_backend()
+            if not keys:
+                raise RuntimeError("search_api_key_missing:gemini_search")
+            return await self._search_gemini(
+                query=cleaned_query,
+                keys=self._ordered_keys(keys),
+                endpoint=endpoint,
+                model=model,
+            )
         effective, keys, endpoint = self._resolve_backend()
         if effective == "searxng":
             if not endpoint.startswith(("http://", "https://")):
@@ -254,6 +529,143 @@ class WebSearchBridge:
             keys=self._ordered_keys(keys),
             endpoint=endpoint,
         )
+
+    async def _search_gemini(
+        self,
+        *,
+        query: str,
+        keys: list[str],
+        endpoint: str,
+        model: str,
+    ) -> list[SearchResult]:
+        url = self._build_gemini_generate_url(endpoint, model)
+        timeout = aiohttp.ClientTimeout(total=self._timeout_seconds)
+        payload = {
+            "systemInstruction": {
+                "parts": [{"text": _GEMINI_SEARCH_SYSTEM_INSTRUCTION}]
+            },
+            "contents": [{"role": "user", "parts": [{"text": query}]}],
+            "tools": [{"googleSearch": {}}],
+        }
+        last_error: Exception | None = None
+        async with aiohttp.ClientSession(trust_env=True, timeout=timeout) as session:
+            for key in keys:
+                headers = {
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": key,
+                }
+                try:
+                    async with session.post(
+                        url, json=payload, headers=headers
+                    ) as resp:
+                        status, data, raw_text = await self._read_response(resp)
+                except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                    raise RuntimeError(
+                        f"gemini_search request failed: {_redact(str(exc), keys)}"
+                    ) from exc
+
+                if status == 200 and isinstance(data, dict):
+                    return self._parse_gemini_search_results(data)
+
+                safe_text = _redact(raw_text[:240], keys)
+                err = RuntimeError(
+                    f"gemini_search failed: status={status} body={safe_text}"
+                )
+                if status in _RETRYABLE_HTTP_STATUSES:
+                    last_error = err
+                    continue
+                raise err
+
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("gemini_search failed with all configured keys")
+
+    def _parse_gemini_search_results(
+        self, data: dict[str, Any]
+    ) -> list[SearchResult]:
+        candidates = data.get("candidates")
+        if not isinstance(candidates, list) or not candidates:
+            return []
+        first = candidates[0] if isinstance(candidates[0], dict) else {}
+        content = first.get("content") if isinstance(first.get("content"), dict) else {}
+        parts = content.get("parts") if isinstance(content.get("parts"), list) else []
+        text_chunks: list[str] = []
+        for part in parts:
+            if not isinstance(part, dict) or part.get("thought"):
+                continue
+            text = part.get("text")
+            if isinstance(text, str) and text.strip():
+                text_chunks.append(text.strip())
+        summary_text = "\n".join(text_chunks).strip()
+
+        grounding = (
+            first.get("groundingMetadata")
+            if isinstance(first.get("groundingMetadata"), dict)
+            else {}
+        )
+        chunks = (
+            grounding.get("groundingChunks")
+            if isinstance(grounding.get("groundingChunks"), list)
+            else []
+        )
+        supports = (
+            grounding.get("groundingSupports")
+            if isinstance(grounding.get("groundingSupports"), list)
+            else []
+        )
+
+        snippets_by_idx: dict[int, list[str]] = {}
+        for sup in supports:
+            if not isinstance(sup, dict):
+                continue
+            seg = sup.get("segment")
+            seg_text = (
+                str(seg.get("text") or "").strip() if isinstance(seg, dict) else ""
+            )
+            indices = sup.get("groundingChunkIndices")
+            if not seg_text or not isinstance(indices, list):
+                continue
+            for idx in indices:
+                if isinstance(idx, int):
+                    snippets_by_idx.setdefault(idx, []).append(seg_text)
+
+        web_items: list[SearchResult] = []
+        seen_urls: set[str] = set()
+        for idx, chunk in enumerate(chunks):
+            if not isinstance(chunk, dict):
+                continue
+            web = chunk.get("web")
+            if not isinstance(web, dict):
+                continue
+            uri = str(web.get("uri") or "").strip()
+            title = _truncate(str(web.get("title") or ""), _MAX_TITLE_CHARS)
+            if uri and uri in seen_urls:
+                continue
+            if uri:
+                seen_urls.add(uri)
+            snippet = _truncate(
+                " ".join(snippets_by_idx.get(idx, [])), _MAX_SNIPPET_CHARS
+            )
+            if uri or title or snippet:
+                web_items.append(
+                    SearchResult(title=title, url=uri, snippet=snippet)
+                )
+
+        results: list[SearchResult] = []
+        if summary_text:
+            results.append(
+                SearchResult(
+                    title="Google Search Grounded Summary",
+                    url="",
+                    snippet=_truncate(summary_text, _MAX_GEMINI_SUMMARY_CHARS),
+                )
+            )
+        remaining = max(0, self._max_results - len(results))
+        if remaining > 0:
+            results.extend(web_items[:remaining])
+        elif not results:
+            results.extend(web_items[: self._max_results])
+        return results
 
     async def _search_with_keys(
         self,
@@ -618,6 +1030,55 @@ class WebSearchBridge:
             "up-to-date real-time information is unavailable."
         )
 
+    async def decide_search_turn(
+        self,
+        *,
+        message: str,
+        explicit_flag: bool | None = None,
+        query_rewriter: Callable[[str], Awaitable[str | None]] | None = None,
+    ) -> tuple[str | None, str | None]:
+        """Decide whether this turn should search and return ``(prompt_override, query)``."""
+        if not self.enabled:
+            return None, None
+
+        raw_message = (message or "").strip()
+        if not raw_message:
+            return None, None
+
+        prompt_override: str | None = None
+        query: str | None = None
+
+        if is_search_command(raw_message):
+            stripped = strip_search_prefix(raw_message)
+            if not stripped:
+                return None, None
+            prompt_override = stripped
+            query = stripped
+        elif explicit_flag is False:
+            return None, None
+        elif explicit_flag is True:
+            query = raw_message
+        elif self._trigger_mode == "always":
+            query = raw_message
+        elif self._trigger_mode == "auto":
+            if query_rewriter is None:
+                return None, None
+            try:
+                planned = await query_rewriter(raw_message)
+            except Exception:
+                logger.warning(
+                    "[WebChatGateway] web search auto query planner failed",
+                    exc_info=True,
+                )
+                return None, None
+            query = (planned or "").strip() or None
+            if not query:
+                return None, None
+        else:
+            return None, None
+
+        return prompt_override, query
+
     async def resolve_search_prompt(
         self,
         *,
@@ -634,43 +1095,12 @@ class WebSearchBridge:
             append to `system_prompt` for this turn only.
           * `outcome`: structured search result metadata for logging/testing.
         """
-        if not self.enabled:
-            return None, None, None
-
-        raw_message = (message or "").strip()
-        if not raw_message:
-            return None, None, None
-
-        prompt_override: str | None = None
-        query: str | None = None
-
-        if is_search_command(raw_message):
-            stripped = strip_search_prefix(raw_message)
-            if not stripped:
-                return None, None, None
-            prompt_override = stripped
-            query = stripped
-        elif explicit_flag is False:
-            return None, None, None
-        elif explicit_flag is True:
-            query = raw_message
-        elif self._trigger_mode == "always":
-            query = raw_message
-        elif self._trigger_mode == "auto":
-            if query_rewriter is None:
-                return None, None, None
-            try:
-                planned = await query_rewriter(raw_message)
-            except Exception:
-                logger.warning(
-                    "[WebChatGateway] web search auto query planner failed",
-                    exc_info=True,
-                )
-                return None, None, None
-            query = (planned or "").strip() or None
-            if not query:
-                return None, None, None
-        else:
+        prompt_override, query = await self.decide_search_turn(
+            message=message,
+            explicit_flag=explicit_flag,
+            query_rewriter=query_rewriter,
+        )
+        if not query:
             return None, None, None
 
         try:
