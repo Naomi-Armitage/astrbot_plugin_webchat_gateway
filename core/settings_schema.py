@@ -534,6 +534,89 @@ FIELDS: tuple[SettingField, ...] = (
             "可能 180-300 秒，自建中转网关可能更长。范围 5-1800。"
         ),
     ),
+    # All web_search.* fields hot-reload: main.py's `_reload_cfg`
+    # rebuilds the WebSearchBridge from the live ConfigView and swaps it
+    # into LlmBridge + ChatDeps so operators can toggle search or rotate
+    # keys without a restart.
+    SettingField(
+        key="web_search.enabled",
+        section="联网搜索",
+        type="bool",
+        label="启用联网搜索",
+        restart_required=False,
+        hint=(
+            "在调用 LLM 前由插件侧执行检索并注入上下文，不向模型发送 tools 字段，"
+            "避免被 Google/Gemini 上游网关拦截。"
+        ),
+    ),
+    SettingField(
+        key="web_search.provider",
+        section="联网搜索",
+        type="enum",
+        label="搜索引擎",
+        restart_required=False,
+        options=(
+            "astrbot",
+            "tavily",
+            "bocha",
+            "brave",
+            "exa",
+            "firecrawl",
+            "baidu_ai_search",
+            "serpapi",
+            "searxng",
+        ),
+        hint=(
+            "astrbot = 复用 AstrBot 全局已配搜索后端与密钥；"
+            "也可选择独立引擎（tavily/bocha/brave/exa/firecrawl/baidu_ai_search/serpapi/searxng）。"
+        ),
+    ),
+    SettingField(
+        key="web_search.api_key",
+        section="联网搜索",
+        type="string",
+        label="搜索引擎 API Key",
+        secret=True,
+        restart_required=False,
+        hint="provider=astrbot 时可留空自动复用 AstrBot 密钥；provider=searxng 无需填写。",
+    ),
+    SettingField(
+        key="web_search.endpoint",
+        section="联网搜索",
+        type="string",
+        label="自定义搜索地址",
+        restart_required=False,
+        hint="searxng 必填（如 https://searx.example.com）；其它引擎留空走官方地址。",
+    ),
+    SettingField(
+        key="web_search.trigger_mode",
+        section="联网搜索",
+        type="enum",
+        label="触发方式",
+        restart_required=False,
+        options=("manual", "always", "auto"),
+        hint="manual = 前端开关或 /search 触发；always = 默认每轮搜索；auto = 轻量判断并改写搜索词。",
+    ),
+    SettingField(
+        key="web_search.max_results",
+        section="联网搜索",
+        type="int",
+        label="最大结果条数",
+        restart_required=False,
+        min=1,
+        max=10,
+        hint="注入给模型参考的搜索结果数量，范围 1-10，默认 5。",
+    ),
+    SettingField(
+        key="web_search.timeout_seconds",
+        section="联网搜索",
+        type="int",
+        label="搜索超时(秒)",
+        restart_required=False,
+        min=3,
+        max=60,
+        hint="单次搜索超时时间，范围 3-60，默认 15。超时自动降级继续对话。",
+    ),
 )
 
 

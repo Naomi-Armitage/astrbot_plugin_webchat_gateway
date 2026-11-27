@@ -24,6 +24,7 @@ from ..core.ip_guard import IpGuard
 from ..core.llm_bridge import LlmBridge
 from ..core.ratelimit import PerTokenConcurrency
 from ..core.stream_registry import StreamRegistry
+from ..core.web_search_bridge import WebSearchBridge
 from ..storage.base import AbstractStorage, FileRow, TokenRow
 from .common import gate_request, json_response
 from .conversations_overlay import DROP_SESSION_ID
@@ -79,6 +80,10 @@ class ChatDeps:
     cookie_logout_tracker: CookieLogoutTracker | None = None
     trust_referer_as_origin: bool = False
     allow_missing_origin: bool = False
+    # Optional plugin-side Pre-Search bridge. Hot-reloaded via main.py's
+    # `_reload_cfg` (mirrors `image_bridge`) so /site and chat handlers stay
+    # in sync without a restart.
+    web_search_bridge: WebSearchBridge | None = None
 
 
 @dataclass
@@ -89,6 +94,7 @@ class _ParsedRequest:
     message: str
     attachments: list[str]  # list of file_ids
     size: str | None = None  # optional per-request image size/aspect
+    web_search: bool | None = None  # optional per-request pre-search override
 
 
 class _ParseError(Exception):
@@ -168,6 +174,10 @@ def _parse_payload(payload: Any, *, max_attachments: int) -> _ParsedRequest | No
     user_id = str(payload.get("userId") or payload.get("user_id") or "").strip()
     username = (str(payload.get("username") or "").strip() or "WebUser")[:64]
     size = _parse_size(payload.get("size"))
+    raw_ws = payload.get("web_search")
+    if raw_ws is None:
+        raw_ws = payload.get("webSearch")
+    web_search = raw_ws if isinstance(raw_ws, bool) else None
     return _ParsedRequest(
         session_id=session_id[:128],
         user_id=user_id[:128],
@@ -175,6 +185,7 @@ def _parse_payload(payload: Any, *, max_attachments: int) -> _ParsedRequest | No
         message=message,
         attachments=attachments,
         size=size,
+        web_search=web_search,
     )
 
 

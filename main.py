@@ -28,6 +28,7 @@ from .core.prune_orchestrator import PruneOrchestrator, PruneRetentionConfig
 from .core.ratelimit import PerTokenConcurrency, PerTokenUploadGate
 from .core.stream_buffer import InMemoryBuffer, RedisBuffer, StreamBuffer
 from .core.stream_registry import StreamRegistry
+from .core.web_search_bridge import WebSearchBridge
 from .handlers.admin_logs import AdminLogsDeps
 from .handlers.admin_settings import AdminSettingsDeps
 from .handlers.admin_stats import AdminDeps
@@ -182,6 +183,16 @@ class WebChatGatewayPlugin(Star):
             concurrency = PerTokenConcurrency()
             upload_gate = PerTokenUploadGate()
             self._upload_gate = upload_gate
+            web_search_bridge = WebSearchBridge(
+                self.context,
+                enabled=cfg.web_search.enabled,
+                provider=cfg.web_search.provider,
+                api_key=cfg.web_search.api_key,
+                endpoint=cfg.web_search.endpoint,
+                trigger_mode=cfg.web_search.trigger_mode,
+                max_results=cfg.web_search.max_results,
+                timeout_seconds=cfg.web_search.timeout_seconds,
+            )
             llm_bridge = LlmBridge(
                 self.context,
                 history_turns=cfg.history_turns,
@@ -196,6 +207,7 @@ class WebChatGatewayPlugin(Star):
                 chat_fallback_provider_id=cfg.chat_fallback_provider_id,
                 title_provider_id=cfg.title_provider_id,
                 title_fallback_provider_id=cfg.title_fallback_provider_id,
+                web_search_bridge=web_search_bridge,
             )
 
             event_bus = EventBus()
@@ -343,6 +355,7 @@ class WebChatGatewayPlugin(Star):
                 cookie_logout_tracker=cookie_logout_tracker,
                 trust_referer_as_origin=cfg.trust_referer_as_origin,
                 allow_missing_origin=cfg.allow_missing_origin,
+                web_search_bridge=web_search_bridge,
             )
             self._chat_deps = chat_deps
             admin_deps = AdminDeps(
@@ -530,6 +543,25 @@ class WebChatGatewayPlugin(Star):
             except Exception:
                 logger.exception(
                     "[WebChatGateway] image-bridge hot-reload failed"
+                )
+            try:
+                new_web_search_bridge = WebSearchBridge(
+                    self.context,
+                    enabled=self._cfg.web_search.enabled,
+                    provider=self._cfg.web_search.provider,
+                    api_key=self._cfg.web_search.api_key,
+                    endpoint=self._cfg.web_search.endpoint,
+                    trigger_mode=self._cfg.web_search.trigger_mode,
+                    max_results=self._cfg.web_search.max_results,
+                    timeout_seconds=self._cfg.web_search.timeout_seconds,
+                )
+                self._chat_deps.web_search_bridge = new_web_search_bridge
+                self._chat_deps.llm_bridge.set_web_search_bridge(
+                    new_web_search_bridge
+                )
+            except Exception:
+                logger.exception(
+                    "[WebChatGateway] web-search-bridge hot-reload failed"
                 )
 
     async def _restart(self) -> None:

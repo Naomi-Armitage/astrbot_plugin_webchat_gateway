@@ -72,6 +72,10 @@ class SiteDeps:
     # below to the per-message attachment cap and surfaced so the client
     # caps how many reference images it sends. Default 0 → safe degrade.
     image_gen_max_refs_provider: Callable[[], int] = lambda: 0
+    # Live read of plugin-side pre-search capability (enabled + trigger_mode),
+    # resolved off the hot-reloadable WebSearchBridge.
+    web_search_enabled_provider: Callable[[], bool] = lambda: False
+    web_search_trigger_mode_provider: Callable[[], str] = lambda: "manual"
 
 
 def make_site_handlers(deps: SiteDeps):
@@ -141,6 +145,17 @@ def make_site_handlers(deps: SiteDeps):
             )
         except Exception:
             image_gen_max_refs = 0
+        try:
+            web_search_enabled = bool(deps.web_search_enabled_provider())
+        except Exception:
+            web_search_enabled = False
+        try:
+            raw_mode = str(deps.web_search_trigger_mode_provider() or "manual").strip().lower()
+            web_search_trigger_mode = (
+                raw_mode if raw_mode in {"manual", "always", "auto"} else "manual"
+            )
+        except Exception:
+            web_search_trigger_mode = "manual"
         payload = {
             **static_payload,
             "image_gen": {
@@ -148,6 +163,10 @@ def make_site_handlers(deps: SiteDeps):
                 "img2img": image_gen_img2img,
                 "sizes": image_gen_sizes,
                 "max_reference_images": image_gen_max_refs,
+            },
+            "web_search": {
+                "enabled": web_search_enabled,
+                "trigger_mode": web_search_trigger_mode,
             },
         }
         return json_response(

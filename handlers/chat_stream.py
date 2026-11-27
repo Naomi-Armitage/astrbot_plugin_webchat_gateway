@@ -491,6 +491,7 @@ def make_chat_stream_handler(deps: ChatDeps):
             username=data.username,
             message=data.message,
             image_urls=image_urls or None,
+            web_search=data.web_search,
         )
         stream_iter = stream.__aiter__()
         # Persistent pull task across heartbeats. Reusing the same

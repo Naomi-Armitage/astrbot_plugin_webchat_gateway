@@ -10,6 +10,7 @@ export interface ComposerView {
   plusMenu: HTMLDivElement;
   menuUpload: HTMLButtonElement;
   menuImage: HTMLButtonElement;
+  searchBtn: HTMLButtonElement;
   imgRatioBar: HTMLDivElement;
   composerAttachmentsEl: HTMLElement;
   dropOverlayEl: HTMLElement;
@@ -21,7 +22,7 @@ export function createComposer(source: HTMLElement, target: ComposerTarget): Com
   const view: ComposerView = {
     root, inputEl: find("input"), sendBtn: find("send"), fileInputEl: find("fileInput"),
     plusBtn: find("plusBtn"), plusMenu: find("plusMenu"), menuUpload: find("menuUpload"),
-    menuImage: find("menuImage"), imgRatioBar: find("imgRatioBar"),
+    menuImage: find("menuImage"), searchBtn: find("searchBtn"), imgRatioBar: find("imgRatioBar"),
     composerAttachmentsEl: find("composer-attachments"), dropOverlayEl: find("dropOverlay"),
   };
   root.dataset.composer = target;
@@ -36,6 +37,7 @@ export function createComposer(source: HTMLElement, target: ComposerTarget): Com
     view.inputEl.setAttribute("aria-label", "Drop 消息");
     view.fileInputEl.accept = "";
     view.menuImage.hidden = true;
+    view.searchBtn.hidden = true;
     view.menuUpload.querySelector("span")!.textContent = "上传文件";
     view.dropOverlayEl.querySelector(".drop-overlay-inner")!.textContent = "松开以添加文件";
   }

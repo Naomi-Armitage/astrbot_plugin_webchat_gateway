@@ -181,6 +181,71 @@
       }
     }
   },
+  "web_search": {
+    "type": "object",
+    "description": "联网搜索（Pre-Search 检索注入，不向 LLM 发送 tools 字段）",
+    "hint": "在调用 LLM 前先由插件执行搜索并将结果注入本轮系统提示词，不携带 function calling / tools，避免被 Google/Gemini 上游网关拦截。支持直接复用 AstrBot 已配置的搜索引擎密钥，也可独立配置。",
+    "items": {
+      "enabled": {
+        "type": "bool",
+        "description": "启用联网搜索",
+        "hint": "开启且搜索后端凭据/地址就绪后，聊天输入框将显示联网开关，同时支持 /search 与 /web 命令触发。",
+        "default": false
+      },
+      "provider": {
+        "type": "string",
+        "description": "搜索引擎提供方",
+        "hint": "astrbot = 自动复用 AstrBot 全局 provider_settings 中已配置的搜索引擎及 API Key（即使全局联网关闭也可复用）；或选择独立引擎（tavily / bocha / brave / exa / firecrawl / baidu_ai_search / serpapi / searxng）。",
+        "options": [
+          "astrbot",
+          "tavily",
+          "bocha",
+          "brave",
+          "exa",
+          "firecrawl",
+          "baidu_ai_search",
+          "serpapi",
+          "searxng"
+        ],
+        "default": "astrbot"
+      },
+      "api_key": {
+        "type": "string",
+        "description": "搜索引擎 API Key",
+        "hint": "provider=astrbot 时留空即可复用 AstrBot 内配置的密钥（填写则优先覆盖）；provider=searxng 时无需填写；其它独立引擎必填。",
+        "default": ""
+      },
+      "endpoint": {
+        "type": "string",
+        "description": "自定义搜索接口地址（可选）",
+        "hint": "provider=searxng 时必填（形如 https://searx.example.com）；其它引擎留空使用官方默认地址，填写可走自建反代。",
+        "default": ""
+      },
+      "trigger_mode": {
+        "type": "string",
+        "description": "默认触发方式",
+        "hint": "manual = 手动点击聊天页联网开关或输入 /search 触发（默认）；always = 每轮自动联网（用户仍可在前端关闭）；auto = 先用轻量模型判断是否需要联网并改写搜索词。",
+        "options": [
+          "manual",
+          "always",
+          "auto"
+        ],
+        "default": "manual"
+      },
+      "max_results": {
+        "type": "int",
+        "description": "单次检索返回条数",
+        "hint": "注入给 LLM 的最大搜索结果数，范围 1-10，默认 5。",
+        "default": 5
+      },
+      "timeout_seconds": {
+        "type": "int",
+        "description": "搜索请求超时（秒）",
+        "hint": "单次搜索 HTTP 超时，范围 3-60，默认 15。超时会自动降级为普通对话，不会阻断回复。",
+        "default": 15
+      }
+    }
+  },
   "ip_brute_force_max_fails": {
     "type": "int",
     "description": "同 IP 鉴权失败多少次后封禁",

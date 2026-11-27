@@ -10,10 +10,14 @@ still uses `llm_generate`.
 from __future__ import annotations
 
 import asyncio
+import datetime as _dt
 import json
-from typing import AsyncIterator, Sequence
+from typing import TYPE_CHECKING, AsyncIterator, Sequence
 
 from astrbot.api import logger
+
+if TYPE_CHECKING:
+    from .web_search_bridge import WebSearchBridge
 
 # AstrBot raises this from openai_source / similar provider sources when an
 # upstream LLM responds with finish_reason=stop AND zero completion tokens
@@ -66,6 +70,7 @@ class LlmBridge:
         chat_fallback_provider_id: str = "",
         title_provider_id: str = "",
         title_fallback_provider_id: str = "",
+        web_search_bridge: WebSearchBridge | None = None,
     ) -> None:
         self._context = context
         self._history_turns = max(0, history_turns)
@@ -128,6 +133,13 @@ class LlmBridge:
         else:
             self._total_stream_timeout = float(total_stream_timeout_seconds)
         self._persona_cache: tuple[str | None, str | None] | None = None
+        self._web_search_bridge: WebSearchBridge | None = web_search_bridge
+
+    def set_web_search_bridge(
+        self, bridge: WebSearchBridge | None
+    ) -> None:
+        """Hot-swap the pre-search bridge after an admin settings reload."""
+        self._web_search_bridge = bridge
 
     async def _resolve_provider_id(self, *, umo: str, for_title: bool = False) -> str | None:
         """Return the chat provider id to use for ``umo``.
@@ -336,6 +348,121 @@ class LlmBridge:
         kept_reversed.reverse()
         return kept_reversed
 
+    _SEARCH_PLANNER_SYSTEM_PROMPT = (
+        "你是联网搜索查询规划器。根据当前日期、最近对话上下文和用户的最新问题，"
+        "判断是否需要联网检索最新或外部事实信息。\n"
+        "规则：\n"
+        "- 如果不需要联网（如闲聊、翻译、写代码、纯逻辑/概念解释、基于已给出文本的处理），"
+        "只输出：NO_SEARCH\n"
+        "- 如果需要联网（如最新新闻、实时价格/天气/版本、近期事件、具体产品或人物近期信息），"
+        "只输出一行简洁的搜索关键词（保留实体名称与时间限定，不要加引号、前缀或解释）。"
+    )
+
+    async def _plan_web_search_query(
+        self,
+        *,
+        unified_origin: str,
+        message: str,
+        contexts: list[dict],
+    ) -> str | None:
+        """Lightweight no-tools LLM call to decide & rewrite a search query."""
+        provider_id = await self._resolve_provider_id(
+            umo=unified_origin, for_title=True
+        )
+        if not provider_id:
+            return None
+        recent_lines: list[str] = []
+        for entry in contexts[-4:]:
+            role = str(entry.get("role") or "").strip().lower()
+            if role not in {"user", "assistant"}:
+                continue
+            content = entry.get("content")
+            if isinstance(content, str):
+                text = content.strip()
+            elif isinstance(content, list):
+                text = " ".join(
+                    str(seg.get("text") or "").strip()
+                    for seg in content
+                    if isinstance(seg, dict) and isinstance(seg.get("text"), str)
+                ).strip()
+            else:
+                text = ""
+            if text:
+                recent_lines.append(f"[{role}]: {text[:240]}")
+        today = _dt.date.today().isoformat()
+        prompt_parts = [f"当前日期: {today}"]
+        if recent_lines:
+            prompt_parts.append("最近对话:\n" + "\n".join(recent_lines))
+        prompt_parts.append(f"用户最新问题: {message[:500]}")
+        planner_prompt = "\n\n".join(prompt_parts)
+        planner_timeout = min(10.0, self._timeout) if self._timeout else 10.0
+        try:
+            resp = await asyncio.wait_for(
+                self._context.llm_generate(
+                    chat_provider_id=provider_id,
+                    prompt=planner_prompt,
+                    system_prompt=self._SEARCH_PLANNER_SYSTEM_PROMPT,
+                ),
+                timeout=planner_timeout,
+            )
+        except Exception:
+            logger.warning(
+                "[WebChatGateway] auto web-search planner failed",
+                exc_info=True,
+            )
+            return None
+        raw = (getattr(resp, "completion_text", "") or "").strip()
+        if not raw:
+            return None
+        first_line = raw.splitlines()[0].strip().strip("\"'`“”")
+        if not first_line or first_line.upper().startswith("NO_SEARCH"):
+            return None
+        return first_line[:300]
+
+    async def _apply_web_search(
+        self,
+        *,
+        unified_origin: str,
+        message: str,
+        contexts: list[dict],
+        system_prompt: str | None,
+        web_search: bool | None,
+    ) -> tuple[str, str | None]:
+        """Run plugin-side Pre-Search if active and merge results into system_prompt."""
+        bridge = self._web_search_bridge
+        if bridge is None:
+            return message, system_prompt
+
+        async def _rewrite(raw_msg: str) -> str | None:
+            return await self._plan_web_search_query(
+                unified_origin=unified_origin,
+                message=raw_msg,
+                contexts=contexts,
+            )
+
+        prompt_override, search_block, outcome = await bridge.resolve_search_prompt(
+            message=message,
+            explicit_flag=web_search,
+            query_rewriter=_rewrite,
+        )
+        if outcome is not None:
+            logger.info(
+                "[WebChatGateway] pre-search query=%r results=%d err=%s",
+                outcome.query[:80],
+                len(outcome.results),
+                outcome.error or "none",
+            )
+        effective_prompt = prompt_override if prompt_override is not None else message
+        if search_block:
+            effective_system = (
+                f"{system_prompt}\n\n{search_block}"
+                if system_prompt
+                else search_block
+            )
+        else:
+            effective_system = system_prompt
+        return effective_prompt, effective_system
+
     async def generate_reply(
         self,
         *,
@@ -344,6 +471,7 @@ class LlmBridge:
         username: str,
         message: str,
         image_urls: list[str] | None = None,
+        web_search: bool | None = None,
     ) -> str:
         # Wrap the entire flow in a single timeout. Without this, slow
         # provider lookup / persona resolution / conversation_manager calls
@@ -357,6 +485,7 @@ class LlmBridge:
                     username=username,
                     message=message,
                     image_urls=image_urls,
+                    web_search=web_search,
                 ),
                 timeout=self._timeout,
             )
@@ -371,6 +500,7 @@ class LlmBridge:
         username: str,
         message: str,
         image_urls: list[str] | None = None,
+        web_search: bool | None = None,
     ) -> str:
         # Namespace by token so two callers passing the same sessionId never
         # share conversation history across tokens.
@@ -396,6 +526,13 @@ class LlmBridge:
             )
 
         contexts = await self._history_contexts(unified_origin, cid)
+        effective_prompt, effective_system_prompt = await self._apply_web_search(
+            unified_origin=unified_origin,
+            message=message,
+            contexts=contexts,
+            system_prompt=system_prompt,
+            web_search=web_search,
+        )
 
         # Unified low-level call (mirrors generate_reply_stream): the
         # CURRENT user message goes as `prompt`, prior turns as
@@ -403,9 +540,9 @@ class LlmBridge:
         # `system_prompt` channel — NOT inlined into the prompt text.
         # `image_urls` is only included when present so older provider
         # builds without the kwarg still serve text-only chats.
-        kwargs: dict[str, object] = {"prompt": message, "contexts": contexts}
-        if system_prompt:
-            kwargs["system_prompt"] = system_prompt
+        kwargs: dict[str, object] = {"prompt": effective_prompt, "contexts": contexts}
+        if effective_system_prompt:
+            kwargs["system_prompt"] = effective_system_prompt
         if image_urls:
             kwargs["image_urls"] = image_urls
         try:
@@ -434,6 +571,7 @@ class LlmBridge:
         username: str,
         message: str,
         image_urls: list[str] | None = None,
+        web_search: bool | None = None,
     ) -> AsyncIterator[str]:
         # Streaming has TWO independent timeouts:
         #   * Per-chunk idle (`self._timeout`): fires if no new chunk
@@ -469,6 +607,13 @@ class LlmBridge:
                 )
 
             contexts = await self._history_contexts(unified_origin, cid)
+            effective_prompt, effective_system_prompt = await self._apply_web_search(
+                unified_origin=unified_origin,
+                message=message,
+                contexts=contexts,
+                system_prompt=system_prompt,
+                web_search=web_search,
+            )
 
             collected: list[str] = []
             # Same shape as the non-streaming path: current message as
@@ -478,11 +623,11 @@ class LlmBridge:
             # provider builds without them still serve text-only /
             # persona-less chats.
             stream_kwargs: dict[str, object] = {
-                "prompt": message,
+                "prompt": effective_prompt,
                 "contexts": contexts,
             }
-            if system_prompt:
-                stream_kwargs["system_prompt"] = system_prompt
+            if effective_system_prompt:
+                stream_kwargs["system_prompt"] = effective_system_prompt
             if image_urls:
                 stream_kwargs["image_urls"] = image_urls
             try:

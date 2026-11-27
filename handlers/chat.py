@@ -535,6 +535,7 @@ def make_chat_handler(deps: ChatDeps):
                         username=data.username,
                         message=data.message,
                         image_urls=image_urls or None,
+                        web_search=data.web_search,
                     )
                     llm_succeeded = True
                 except Exception as exc:

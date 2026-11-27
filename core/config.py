@@ -196,6 +196,24 @@ class ImageGenConfig:
 
 
 @dataclass(frozen=True)
+class WebSearchConfig:
+    """Plugin-side Pre-Search configuration (no LLM `tools` payload).
+
+    Executes search before calling the LLM and injects results into the
+    per-turn system prompt, avoiding upstream gateway blocks on Google/Gemini
+    `tools` fields.
+    """
+
+    enabled: bool
+    provider: str
+    api_key: str
+    endpoint: str
+    trigger_mode: Literal["manual", "always", "auto"]
+    max_results: int
+    timeout_seconds: int
+
+
+@dataclass(frozen=True)
 class DropConfig:
     """Drop — multi-device self-to-self file/note transfer (no LLM).
 
@@ -250,6 +268,7 @@ class ConfigView:
     streaming: StreamingConfig
     uploads: UploadsConfig
     image_gen: ImageGenConfig
+    web_search: WebSearchConfig
     drop: DropConfig
 
     @property
@@ -655,6 +674,51 @@ class ConfigView:
             _get(raw_image_gen, "img2img"), default=False
         )
 
+        raw_web_search = _get(cfg, "web_search", {}) or {}
+        web_search_enabled = _parse_bool(
+            _get(raw_web_search, "enabled"), default=False
+        )
+        web_search_provider = (
+            str(_get(raw_web_search, "provider") or "astrbot").strip().lower()
+            or "astrbot"
+        )
+        if web_search_provider not in {
+            "astrbot",
+            "tavily",
+            "bocha",
+            "brave",
+            "exa",
+            "firecrawl",
+            "baidu_ai_search",
+            "serpapi",
+            "searxng",
+        }:
+            logger.warning(
+                "[WebChatGateway] unknown web_search.provider=%s, fallback to astrbot",
+                web_search_provider,
+            )
+            web_search_provider = "astrbot"
+        web_search_api_key = str(_get(raw_web_search, "api_key") or "").strip()
+        web_search_endpoint = str(
+            _get(raw_web_search, "endpoint") or ""
+        ).strip().rstrip("/")
+        web_search_trigger_mode = (
+            str(_get(raw_web_search, "trigger_mode") or "manual").strip().lower()
+            or "manual"
+        )
+        if web_search_trigger_mode not in {"manual", "always", "auto"}:
+            logger.warning(
+                "[WebChatGateway] unknown web_search.trigger_mode=%s, fallback to manual",
+                web_search_trigger_mode,
+            )
+            web_search_trigger_mode = "manual"
+        web_search_max_results = _clamp_int(
+            _get(raw_web_search, "max_results"), default=5, lo=1, hi=10
+        )
+        web_search_timeout = _clamp_int(
+            _get(raw_web_search, "timeout_seconds"), default=15, lo=3, hi=60
+        )
+
         raw_drop = _get(cfg, "drop", {}) or {}
         drop_enabled = _parse_bool(_get(raw_drop, "enabled"), default=True)
         drop_max_file_size_mb = _clamp_int(
@@ -730,6 +794,15 @@ class ConfigView:
                 size=image_gen_size,
                 timeout_seconds=image_gen_timeout,
                 img2img=image_gen_img2img,
+            ),
+            web_search=WebSearchConfig(
+                enabled=web_search_enabled,
+                provider=web_search_provider,
+                api_key=web_search_api_key,
+                endpoint=web_search_endpoint,
+                trigger_mode=web_search_trigger_mode,
+                max_results=web_search_max_results,
+                timeout_seconds=web_search_timeout,
             ),
             drop=DropConfig(
                 enabled=drop_enabled,

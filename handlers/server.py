@@ -367,6 +367,15 @@ def build_app(deps: ServerDeps) -> web.Application:
                 if deps.chat.image_bridge is not None
                 else 0
             ),
+            web_search_enabled_provider=lambda: (
+                deps.chat.web_search_bridge is not None
+                and deps.chat.web_search_bridge.enabled
+            ),
+            web_search_trigger_mode_provider=lambda: (
+                deps.chat.web_search_bridge.trigger_mode
+                if deps.chat.web_search_bridge is not None
+                else "manual"
+            ),
         )
     )
     app.router.add_get(cfg.site_info_path, site["get_site"])

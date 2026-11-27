@@ -1268,6 +1268,31 @@ footer textarea:focus {
    doesn't float with a dead gap. */
 .plus-btn[hidden] { display: none; }
 
+.search-btn {
+  flex: 0 0 32px;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  display: inline-grid;
+  place-items: center;
+  background: transparent;
+  color: var(--ink-soft);
+  border: none;
+  border-radius: 8px;
+  cursor: pointer;
+  align-self: flex-end;
+  margin-bottom: 2px;
+  transition: color .15s ease, background .15s ease;
+}
+.search-btn:hover { color: var(--accent); background: var(--accent-soft); }
+.search-btn[aria-pressed="true"] {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.search-btn:disabled { opacity: .45; cursor: not-allowed; }
+.search-btn svg { width: 18px; height: 18px; }
+.search-btn[hidden] { display: none; }
+
 /* Secondary menu — pops upward above the input box. */
 .plus-menu {
   position: absolute;

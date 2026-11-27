@@ -48,6 +48,7 @@ const LS_PENDING_LOCAL_DELETES = "wcg.chat.pending_local_deletes";
 // not yet been ack'd, driving idempotent background retry so a delete
 // survives a backgrounded / timed-out request instead of rolling back.
 const LS_PENDING_SESSION_DELETES = "wcg.chat.pending_session_deletes";
+const LS_WEB_SEARCH_OVERRIDE = "wcg.chat.web_search_enabled";
 
 const API = "/api/webchat";
 const CHAT_URL = `${API}/chat`;
@@ -101,6 +102,16 @@ let IMG2IMG_SUPPORTED = false;
 // Default 1 so a server that doesn't report it degrades to single-reference.
 let IMG2IMG_MAX_REFS = 1;
 let IMAGE_SIZES: string[] = [];  // allowed output sizes for the configured model (from /site)
+let webSearchEnabled = false;
+let webSearchTriggerMode: "manual" | "always" | "auto" = "manual";
+let webSearchUserOverride: boolean | null = (() => {
+  try {
+    const saved = localStorage.getItem(LS_WEB_SEARCH_OVERRIDE);
+    if (saved === "1") return true;
+    if (saved === "0") return false;
+  } catch {}
+  return null;
+})();
 const RESIZE_TARGET_LONG_EDGE = 2048;
 const RESIZE_JPEG_QUALITY = 0.85;
 // Files already comfortably below the long-edge cap AND under this size get
@@ -331,6 +342,7 @@ const sessionScrollbarEl = $("sessionScrollbar");
 const plusBtn = $<HTMLButtonElement>("plusBtn");
 const menuUpload = $<HTMLButtonElement>("menuUpload");
 const menuImage = $<HTMLButtonElement>("menuImage");
+const searchBtn = $<HTMLButtonElement>("searchBtn");
 const fileInputEl = $<HTMLInputElement>("fileInput");
 const imgRatioBar = $<HTMLDivElement>("imgRatioBar");
 const footerEl = document.querySelector("footer") as HTMLElement;
@@ -4218,6 +4230,7 @@ function refreshComposerContext(): void {
   menuImage.hidden = !imageGenerationEnabled;
   refreshPlusBtnVisibility();
   refreshImageModeState();
+  refreshWebSearchState();
   renderComposerAttachments();
   updateSendButtonState();
   updateRefreshButtonState();
@@ -4329,6 +4342,10 @@ async function loadChatSite(): Promise<void> {
         sizes?: string[];
         max_reference_images?: number;
       };
+      web_search?: {
+        enabled?: boolean;
+        trigger_mode?: string;
+      };
     };
     // 生图入口的可见性按服务端配置切换。服务端的 image_gen.enabled
     // 是基于 ImageBridge.enabled 读出来的（同时要求 endpoint + api_key
@@ -4369,6 +4386,13 @@ async function loadChatSite(): Promise<void> {
       }
       refreshImageModeState();
     }
+    webSearchEnabled = !!(data.web_search && data.web_search.enabled);
+    {
+      const rawMode = String(data.web_search?.trigger_mode || "manual").toLowerCase();
+      webSearchTriggerMode =
+        rawMode === "always" || rawMode === "auto" ? rawMode : "manual";
+    }
+    refreshWebSearchState();
     // Apply server-driven upload caps (overrides hardcoded defaults).
     // An operator who edits config to raise max_attachments_per_message
     // from 4 to 8 expects the UI to follow without a code change.
@@ -4707,6 +4731,10 @@ async function streamChat(
   // (stop button, page unload, session-level lifecycle).
   const body: Record<string, unknown> = { session_id: sid, username, message };
   if (attachments.length) body.attachments = attachments.map((a) => ({ file_id: a.file_id }));
+  if (!isImageCommand(message)) {
+    const ws = effectiveWebSearchFlag();
+    if (typeof ws === "boolean") body.web_search = ws;
+  }
   const resp = await fetch(CHAT_STREAM_URL, {
     method: "POST",
     credentials: "same-origin",
@@ -6222,6 +6250,9 @@ async function runNonStreamingSend(sid: string, message: string, attachments: At
     if (isImageCommand(message)) {
       const sz = currentImgSize();
       if (sz) body.size = sz;
+    } else {
+      const ws = effectiveWebSearchFlag();
+      if (typeof ws === "boolean") body.web_search = ws;
     }
     const resp = await fetchWithTimeout(
       CHAT_URL,
@@ -6911,7 +6942,60 @@ function refreshImageModeState(): void {
   // Show the ratio chips only in image mode AND when the model actually
   // offers a choice.
   imgRatioBar.hidden = !armed || IMAGE_SIZES.length === 0;
+  refreshWebSearchState();
 }
+
+const SEARCH_CMD_RE = /^\/(?:search|web)(?:\s|$)/i;
+
+function isWebSearchArmed(): boolean {
+  if (!webSearchEnabled) return false;
+  if (SEARCH_CMD_RE.test(inputEl.value.trim())) return true;
+  if (webSearchUserOverride !== null) return webSearchUserOverride;
+  return webSearchTriggerMode === "always";
+}
+
+function effectiveWebSearchFlag(): boolean | undefined {
+  if (!webSearchEnabled) return undefined;
+  if (webSearchUserOverride !== null) return webSearchUserOverride;
+  if (webSearchTriggerMode === "always") return true;
+  return undefined;
+}
+
+function persistWebSearchOverride(val: boolean | null): void {
+  webSearchUserOverride = val;
+  try {
+    if (val === null) localStorage.removeItem(LS_WEB_SEARCH_OVERRIDE);
+    else localStorage.setItem(LS_WEB_SEARCH_OVERRIDE, val ? "1" : "0");
+  } catch {}
+}
+
+function refreshWebSearchState(): void {
+  searchBtn.hidden = !webSearchEnabled;
+  if (!webSearchEnabled) return;
+  const imageArmed = isImageCommand(inputEl.value);
+  const armed = !imageArmed && isWebSearchArmed();
+  searchBtn.disabled = imageArmed;
+  searchBtn.setAttribute("aria-pressed", armed ? "true" : "false");
+  const label = armed
+    ? "联网搜索：已开启（点击关闭）"
+    : webSearchTriggerMode === "auto" && webSearchUserOverride === null
+      ? "联网搜索：自动判断（点击强制开启）"
+      : "联网搜索：已关闭（点击开启）";
+  searchBtn.title = label;
+  searchBtn.setAttribute("aria-label", label);
+}
+
+searchBtn.addEventListener("click", () => {
+  if (searchBtn.disabled || searchBtn.hidden) return;
+  if (webSearchTriggerMode === "auto") {
+    persistWebSearchOverride(webSearchUserOverride === true ? null : true);
+  } else {
+    const currentlyOn = isWebSearchArmed();
+    persistWebSearchOverride(!currentlyOn);
+  }
+  refreshWebSearchState();
+  inputEl.focus();
+});
 menuImage.addEventListener("click", () => {
   if (menuImage.disabled) return;
   closePlusMenu();
