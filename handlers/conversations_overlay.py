@@ -35,6 +35,7 @@ EVENT_STREAM_ENDED = "stream_ended"
 # Payload of drop_message_added is the same wire dict the /drop/messages
 # list returns for one row — one schema, three consumers (POST response,
 # list endpoint, long-poll).
+EVENT_DROP_PINS_CHANGED = "drop_pins_changed"
 EVENT_DROP_MESSAGE_ADDED = "drop_message_added"
 EVENT_DROP_MESSAGE_DELETED = "drop_message_deleted"
 EVENT_DROP_HISTORY_CLEARED = "drop_history_cleared"
@@ -184,6 +185,7 @@ __all__ = [
     "EVENT_HISTORY_CLEARED",
     "EVENT_STREAM_STARTED",
     "EVENT_STREAM_ENDED",
+    "EVENT_DROP_PINS_CHANGED",
     "EVENT_DROP_MESSAGE_ADDED",
     "EVENT_DROP_MESSAGE_DELETED",
     "EVENT_DROP_HISTORY_CLEARED",

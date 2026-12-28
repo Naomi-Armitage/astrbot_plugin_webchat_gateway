@@ -37,7 +37,9 @@ from .ddl import (
     V5_TO_V6_MYSQL,
     V6_TO_V7_MYSQL,
     V7_TO_V8_MYSQL,
+    V8_TO_V9_MYSQL,
 )
+from .drop_filters import drop_filters
 
 
 # MySQL error 1060: Duplicate column name. Catching by code (rather than
@@ -183,6 +185,13 @@ class MysqlStorage(AbstractStorage):
                             if not exc.args or exc.args[0] != _ERR_DUP_KEY_NAME:
                                 raise
                         stored = "8"
+                    if stored == "8":
+                        try:
+                            await cur.execute(V8_TO_V9_MYSQL)
+                        except aiomysql.OperationalError as exc:
+                            if not exc.args or exc.args[0] != _ERR_DUP_COLUMN:
+                                raise
+                        stored = "9"
                     # Persist the marker only when the ladder
                     # actually advanced (`stored != stored_pre`). A
                     # boot whose stored value already matches CURRENT
@@ -1360,6 +1369,7 @@ class MysqlStorage(AbstractStorage):
             mime=str(row["mime"] or ""),
             size_bytes=int(row["size_bytes"] or 0),
             created_at=int(row["created_at"]),
+            pinned_at=row["pinned_at"],
             deleted_at=(
                 int(row["deleted_at"]) if row["deleted_at"] is not None else None
             ),
@@ -1410,9 +1420,13 @@ class MysqlStorage(AbstractStorage):
         limit: int,
         before_id: int | None,
         include_deleted: bool,
+        query: str = "",
+        category: str = "",
+        pinned_only: bool = False,
     ) -> list[DropMessageRow]:
-        clauses = ["token_name = %s"]
-        params: list = [token_name]
+        clauses, params = drop_filters(query, category, pinned_only, "%s")
+        clauses.append("token_name = %s")
+        params.append(token_name)
         if not include_deleted:
             clauses.append("deleted_at IS NULL")
         async with self._read_tx() as conn:
@@ -1439,7 +1453,7 @@ class MysqlStorage(AbstractStorage):
                 params.append(limit)
                 sql = (
                     "SELECT id, token_name, device_id, device_name, kind, text, "
-                    "file_id, filename, mime, size_bytes, created_at, deleted_at "
+                    "file_id, filename, mime, size_bytes, created_at, deleted_at, pinned_at "
                     "FROM webchat_drop_messages "
                     f"WHERE {' AND '.join(clauses)} "
                     "ORDER BY created_at DESC, id DESC LIMIT %s"
@@ -1447,6 +1461,21 @@ class MysqlStorage(AbstractStorage):
                 await cur.execute(sql, tuple(params))
                 rows = await cur.fetchall()
         return [self._row_to_drop_message(r) for r in rows]
+
+    async def set_drop_pins(
+        self, *, token_name: str, ids: list[int], pinned_at: int | None
+    ) -> int:
+        placeholders = ", ".join(["%s"] * len(ids))
+        previous = "IS NULL" if pinned_at is not None else "IS NOT NULL"
+        sql = (
+            "UPDATE webchat_drop_messages SET pinned_at = %s "
+            "WHERE token_name = %s AND deleted_at IS NULL "
+            f"AND pinned_at {previous} AND id IN ({placeholders})"
+        )
+        async with self._write_tx() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(sql, (pinned_at, token_name, *ids))
+                return cur.rowcount
 
     async def get_drop_message(
         self, *, token_name: str, message_id: int
@@ -1456,7 +1485,7 @@ class MysqlStorage(AbstractStorage):
                 await cur.execute(
                     "SELECT id, token_name, device_id, device_name, kind, "
                     "text, file_id, filename, mime, size_bytes, "
-                    "created_at, deleted_at "
+                    "created_at, deleted_at, pinned_at "
                     "FROM webchat_drop_messages "
                     "WHERE token_name = %s AND id = %s",
                     (token_name, message_id),
@@ -1520,7 +1549,7 @@ class MysqlStorage(AbstractStorage):
                 await cur.execute(
                     "SELECT id, token_name, device_id, device_name, kind, "
                     "text, file_id, filename, mime, size_bytes, "
-                    "created_at, deleted_at "
+                    "created_at, deleted_at, pinned_at "
                     "FROM webchat_drop_messages "
                     "WHERE deleted_at IS NOT NULL AND deleted_at < %s "
                     "ORDER BY deleted_at ASC LIMIT %s",

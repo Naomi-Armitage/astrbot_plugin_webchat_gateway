@@ -476,7 +476,7 @@ class ConversationService:
             )
 
     async def _build_history_overlay(
-        self, *, token_name: str, session_id: str
+        self, *, token_name: str, session_id: str, expected_count: int | None = None
     ) -> tuple[set[int], dict[int, list[dict]], list[dict[str, Any]]]:
         """Walk `webchat_updates` + CM history once and return overlays.
 
@@ -537,17 +537,46 @@ class ConversationService:
         # CM write failure can leave a complete message_added pair here.
         # Deletes and clears must be replayed before considering that history.
         event_history: list[dict[str, Any]] = []
+        active_stream: str | None = None
+        legacy_failures = 0
         for row in session_events:
             if row.event_type == EVENT_HISTORY_CLEARED:
                 event_history.clear()
+                active_stream = None
+                legacy_failures = 0
                 continue
+            if row.event_type not in (
+                EVENT_MESSAGE_ADDED, EVENT_MESSAGE_DELETED,
+                EVENT_STREAM_STARTED, EVENT_STREAM_ENDED,
+            ):
+                continue
+            try:
+                payload = json.loads(row.payload) if row.payload else {}
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            # A stream announces its question before the first chunk. Only
+            # the matching failure can retract that provisional tail, even
+            # for older events where message_added had no stream_id.
+            if row.event_type == EVENT_STREAM_STARTED:
+                if event_history and event_history[-1]["role"] == "user":
+                    stream_id = payload.get("stream_id")
+                    if event_history[-1].get("stream_id", stream_id) == stream_id:
+                        active_stream = stream_id
+                continue
+            if row.event_type == EVENT_STREAM_ENDED:
+                if active_stream and active_stream == payload.get("stream_id"):
+                    if payload.get("status") == "failed":
+                        # Earlier versions counted failed questions in the
+                        # sidebar and omitted stream_id from message_added.
+                        failed_question = event_history.pop()
+                        if "stream_id" not in failed_question:
+                            legacy_failures += 1
+                    active_stream = None
+                continue
+            active_stream = None
             if row.event_type == EVENT_MESSAGE_DELETED:
-                try:
-                    payload = json.loads(row.payload) if row.payload else {}
-                except (TypeError, ValueError):
-                    continue
-                if not isinstance(payload, dict):
-                    continue
                 index = payload.get("index")
                 role = payload.get("role")
                 if (
@@ -557,14 +586,8 @@ class ConversationService:
                     and event_history[index].get("role") == role
                 ):
                     event_history.pop(index)
-                continue
-            if row.event_type != EVENT_MESSAGE_ADDED:
-                continue
-            try:
-                payload = json.loads(row.payload) if row.payload else {}
-            except (TypeError, ValueError):
-                continue
-            if not isinstance(payload, dict):
+                    # Deletion recomputes the count from committed messages.
+                    legacy_failures = 0
                 continue
             role = payload.get("role")
             content = payload.get("content")
@@ -579,6 +602,8 @@ class ConversationService:
                 "content": content,
                 "incomplete": bool(payload.get("incomplete")),
             }
+            if role == "user" and isinstance(payload.get("stream_id"), str):
+                entry["stream_id"] = payload["stream_id"]
             raw_attachments = payload.get("attachments")
             attachments: list[dict] = []
             if isinstance(raw_attachments, list):
@@ -637,6 +662,14 @@ class ConversationService:
                 # Event list exhausted; remaining CM entries have no
                 # surviving event record (pruned) → leave them unflagged.
                 break
+        # A pruned log can still supply attachment metadata, but cannot
+        # establish a missing tail. Include legacy counts only for a known
+        # stream_started / failed pair, never by comparing message text.
+        if (
+            expected_count is not None
+            and len(event_history) + legacy_failures != expected_count
+        ):
+            event_history = []
         return incomplete_indices, attachments_map, event_history
 
     async def _build_incomplete_map(
@@ -860,20 +893,17 @@ class ConversationService:
         # from the same `record_chat_pair` write.
         incomplete_indices, attachments_map_from_events, event_history = (
             await self._build_history_overlay(
-                token_name=token_name, session_id=session_id
+                token_name=token_name, session_id=session_id,
+                expected_count=getattr(meta, "message_count", -1),
             )
         )
         # `record_chat_pair` writes CM and chat-sync events independently so
         # a transient AstrBot storage error does not fail an already-produced
         # reply. Normally CM is authoritative. If its history is a strict
         # prefix of a complete event snapshot, recover only the missing tail.
-        # `message_count == len(event_history)` proves the retained event log
-        # covers the whole session; after event pruning or an incomplete log,
-        # the counts differ and this path leaves CM untouched.
         event_count = len(event_history)
         if (
             event_count > len(messages)
-            and getattr(meta, "message_count", -1) == event_count
             and all(
                 messages[i].get("role") == event_history[i].get("role")
                 and messages[i].get("content") == event_history[i].get("content")
@@ -886,6 +916,8 @@ class ConversationService:
                     "role": event_msg["role"],
                     "content": event_msg["content"],
                 }
+                if index == event_count - 1 and "stream_id" in event_msg:
+                    recovered["stream_id"] = event_msg["stream_id"]
                 if event_msg.get("incomplete") and event_msg["role"] == "assistant":
                     recovered["incomplete"] = True
                     incomplete_indices.add(index)
@@ -2410,7 +2442,7 @@ class ConversationService:
         user_text: str,
         stream_id: str,
         attachments: list[dict] | None = None,
-    ) -> None:
+    ) -> tuple[int, str] | None:
         """Emit `session_created` (if new) + `message_added(user)` +
         `stream_started` atomically.
 
@@ -2435,8 +2467,9 @@ class ConversationService:
         NOT re-emit the user event (user_already_emitted=True path), so
         attachments only appear here for the streaming flow.
 
-        Must never raise — failures are logged + audited.
+        Return the previous count and preview for a no-content rollback.
         """
+        previous_summary = None
         try:
             now = self._now()
             started_at_ms = int(time.time() * 1000)
@@ -2488,7 +2521,11 @@ class ConversationService:
                     preview=preview,
                     now=now,
                 )
+            previous_summary = (
+                (existing.message_count, existing.preview) if existing else (0, "")
+            )
             user_payload: dict[str, Any] = {
+                "stream_id": stream_id,
                 "role": "user",
                 "content": user_text,
             }
@@ -2537,6 +2574,7 @@ class ConversationService:
                 )
             except Exception:
                 pass
+        return previous_summary
 
     async def emit_stream_ended(
         self,
@@ -2545,13 +2583,27 @@ class ConversationService:
         session_id: str,
         stream_id: str,
         status: str,
+        previous_summary: tuple[int, str] | None = None,
     ) -> None:
         """Append a single `stream_ended` event and notify the event
         bus. `status` is one of `'ok' | 'incomplete' | 'failed'`.
         NO CM write. Must never raise.
         """
+        now = self._now()
+        # The stream still owns the session lock. A failed turn never
+        # reaches CM, so restore just the two fields advanced on open.
+        if status == "failed" and previous_summary is not None:
+            count, preview = previous_summary
+            try:
+                await self._storage.upsert_session_meta(
+                    token_name=token_name, session_id=session_id,
+                    message_count=count, preview=preview, now=now,
+                )
+            except Exception:
+                logger.exception(
+                    "[WebChatGateway] failed to roll back stream %s", stream_id
+                )
         try:
-            now = self._now()
             await self._storage.append_updates(
                 token_name=token_name,
                 events=[

@@ -124,7 +124,9 @@ class TestDropEndpoints:
         ) = await _make_harness(tmp_path, enabled=enabled)
 
         app = web.Application(client_max_size=10 * 1024 * 1024)
+        app.on_cleanup.append(lambda _: storage.close())
         handlers = make_drop_handlers(deps)
+        app.router.add_post("/api/webchat/drop/pins", handlers["pins"])
         app.router.add_post("/api/webchat/drop/send", handlers["send"])
         app.router.add_post("/api/webchat/drop/upload", handlers["upload"])
         app.router.add_get("/api/webchat/drop/messages", handlers["list"])
@@ -150,6 +152,75 @@ class TestDropEndpoints:
     async def _close(self, client: TestClient, server: TestServer) -> None:
         await client.close()
         await server.close()
+
+    async def test_filtered_pages_and_pins_are_token_scoped(self, tmp_path):
+        client, server, storage, bus, _, _, headers, name = await self._client(tmp_path)
+        base = "/api/webchat/drop"
+
+        async def add(text="", filename="", mime="", token=name):
+            return await storage.append_drop_message(
+                token_name=token, device_id="device-1", device_name="PC",
+                kind="file" if filename else "text", text=text,
+                file_id="f" * 16 if filename else None, filename=filename,
+                mime=mime, size_bytes=42, now=100,
+            )
+
+        async def messages(**params):
+            resp = await client.get(base + "/messages", headers=headers, params=params)
+            assert resp.status == 200
+            return await resp.json()
+
+        async def pin(ids, pinned, status=200):
+            resp = await client.post(
+                base + "/pins", headers=headers, json={"ids": ids, "pinned": pinned},
+            )
+            assert resp.status == status
+            return await resp.json()
+
+        try:
+            note = await add("报告 100%_ABC")
+            link = await add("报告 HTTPS://example.com")
+            older = await add(filename="报告_abc.PDF")
+            newer = await add(filename="报告_abc.docx")
+            foreign = await add("报告", token="bob")
+            for kind, filename, mime in (
+                ("image", "img.JPG", ""),
+                ("video", "movie", "video/mp4"),
+                ("audio", "music.mp3", "application/octet-stream"),
+                ("archive", "app.tar.gz", ""),
+                ("code", "origin.py", "text/plain"),
+                ("installer", "app.APK", ""),
+                ("other", "binary.bin", ""),
+            ):
+                mid = await add(filename=filename, mime=mime)
+                assert [m["id"] for m in (await messages(type=kind))["messages"]] == [mid]
+            assert len((await messages(type="file"))["messages"]) == 6
+            assert [m["id"] for m in (await messages(q="%_abc"))["messages"]] == [note]
+            assert [m["id"] for m in (await messages(type="link"))["messages"]] == [link]
+            assert [m["id"] for m in (await messages(type="text"))["messages"]] == [note]
+            first = await messages(type="document", q="报告_ABc", limit=1)
+            assert first["before"] == newer and first["has_more"]
+            second = await messages(type="document", q="报告", before=newer)
+            assert [m["id"] for m in second["messages"]] == [older]
+            assert not second["has_more"]
+            assert (await client.get(base + "/messages?type=invalid", headers=headers)).status == 400
+            await pin([], False, 400)
+            await pin([True], True, 400)
+            assert (await pin([older, foreign, note], True))["changed"] == 2
+            assert (await pin([note], True))["changed"] == 0
+            assert bus.notified == [name]
+            events = await storage.get_updates(token_name=name, since_pts=0, limit=10)
+            assert events[0].event_type == "drop_pins_changed"
+            assert (await storage.get_drop_message(token_name="bob", message_id=foreign)).pinned_at is None
+            pinned = (await messages(pinned=1))["messages"]
+            assert [m["id"] for m in pinned] == [older, note]
+            assert all(m["pinned_at"] > 0 for m in pinned)
+            await storage.soft_delete_drop_message(token_name=name, message_id=note, now=101)
+            assert [m["id"] for m in (await messages(pinned=1))["messages"]] == [older]
+            assert (await pin([older, note], False))["changed"] == 1
+            assert not (await messages(pinned=1))["messages"]
+        finally:
+            await self._close(client, server)
 
     async def test_send_text_note_roundtrip_and_event(
         self, tmp_path: Path
@@ -643,7 +714,9 @@ class TestDropEndpoints:
         deps.enabled = False
 
         app = web.Application(client_max_size=10 * 1024 * 1024)
+        app.on_cleanup.append(lambda _: storage.close())
         handlers = make_drop_handlers(deps)
+        app.router.add_post("/api/webchat/drop/pins", handlers["pins"])
         app.router.add_post("/api/webchat/drop/send", handlers["send"])
         app.router.add_post("/api/webchat/drop/upload", handlers["upload"])
         app.router.add_get(
@@ -662,6 +735,11 @@ class TestDropEndpoints:
             )
             assert resp.status == 403
             assert (await resp.json())["error"] == "drop_disabled"
+
+            resp = await client.post(
+                "/api/webchat/drop/pins", headers=headers, json={"ids": [1], "pinned": True},
+            )
+            assert resp.status == 403
 
             # Serve stays live while disabled (empty history → 404 from
             # the ownership check, NOT 403 — same uniform-not-found
@@ -787,6 +865,7 @@ class TestReservedSessionGuards:
         headers = {"Authorization": f"Bearer {plaintext}"}
 
         app = web.Application()
+        app.on_cleanup.append(lambda _: storage.close())
         app.router.add_get("/api/webchat/conversations", handlers["list"])
         app.router.add_get(
             "/api/webchat/conversations/{session_id}", handlers["get"]
