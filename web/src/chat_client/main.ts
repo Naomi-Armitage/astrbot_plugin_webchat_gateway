@@ -1,5 +1,4 @@
 import { createComposer, autosizeComposer, type ComposerTarget } from "./composer";
-import { MessageSearch, locateMessage, searchButton, searchHeader, searchIcon, setPinButton, type SearchItem } from "./message-search";
 import { ConversationPanel } from "./conversation-panel";
 import { isDropImage } from "./drop-image";
 import { compareDropNewestFirst, isOlderDropMessage, type DropOrderKey } from "./drop-order";
@@ -227,13 +226,16 @@ interface HistoryItem {
   role: Role;
   text: string;
   ts: number;
-  peerStreamId?: string;
   incomplete?: boolean;
   attachments?: AttachmentRef[];
   // Per-request image size/aspect chosen when this turn was an /image
   // command — persisted so a regenerate can re-thread it to the bridge.
   size?: string;
-  // Failed turns stay local until the user retries, edits or discards them.
+  // Local-only failure marker for user-side turns that didn't go through
+  // (cancelled before any chunk, network error, server rejected, etc).
+  // We render a small status caption + retry/edit links under the bubble
+  // and the entry is NOT promoted to the server CM (so the next LLM turn
+  // doesn't see it). Cleared on successful retry/edit.
   failure?: { reason: FailureReason };
 }
 type FailureReason = "stopped" | "send_failed";
@@ -285,7 +287,6 @@ interface ServerConversationsResponse {
 interface ServerMessage {
   role: ServerRole;
   content: string;
-  stream_id?: string;
   ts?: number;
   incomplete?: boolean;
   attachments?: AttachmentRef[];
@@ -306,7 +307,6 @@ type EventType =
   | "message_deleted"
   | "stream_started"
   | "stream_ended"
-  | "drop_pins_changed"
   | "drop_message_added"
   | "drop_message_deleted"
   | "drop_history_cleared"
@@ -527,7 +527,6 @@ const serverRoleToLocal = (r: ServerRole): Role => r === "assistant" ? "bot" : "
 const localRoleToServer = (r: Role): ServerRole => r === "bot" ? "assistant" : "user";
 
 function replayActive(): void {
-  chatSearch.refresh();
   // Preserve scroll position when the user wasn't already pinned to
   // the bottom. Mid-history regenerate / mid-history delete used to
   // snap the viewport to the new bottom even when the user was
@@ -822,8 +821,6 @@ for (const root of [msgs, dropMessagesEl]) root.addEventListener("click", (e: Mo
     if (actionBtn.dataset.action === "copy") {
       const anchor = copyToastAnchor(e, actionBtn);
       void copyMessage(item.text, actionBtn).then((ok) => { if (ok) showCopyToast(anchor.x, anchor.y, actionBtn.ownerDocument); });
-    } else if (actionBtn.dataset.action === "pin") {
-      toggleDropPin(item.id);
     } else if (actionBtn.dataset.action === "delete") {
       void deleteDropMessage(item.id);
     }
@@ -1122,9 +1119,6 @@ function buildMessageActions(role: "user" | "bot", _bubble: HTMLDivElement, drop
   actions.appendChild(delBtn);
 
   if (dropMessage) {
-    const pin = searchButton("msg-action-btn msg-action-pin", "置顶", "pin");
-    pin.dataset.action = "pin";
-    actions.prepend(pin);
     if (dropMessage.file_id) {
       const download = document.createElement("a");
       download.className = "msg-action-btn";
@@ -1204,7 +1198,7 @@ function applyUserFailureChrome(
   badge.setAttribute("aria-label", "重试发送");
   badge.title = "重试";
   badge.innerHTML = ICON_BADGE_REFRESH;
-  badge.addEventListener("click", () => void retryFailedUserMessage(bubble));
+  badge.addEventListener("click", () => void retryFailedUserMessage(bubble, text, attachments));
   wrapper.appendChild(badge);
   wrapper.appendChild(bubble);
   // Edit + delete grouped in one container so they sit side-by-side on a
@@ -1225,7 +1219,7 @@ function applyUserFailureChrome(
   del.setAttribute("aria-label", "删除消息");
   del.title = "删除";
   del.innerHTML = ICON_TRASH;
-  del.addEventListener("click", () => deleteFailedUserMessage(bubble));
+  del.addEventListener("click", () => deleteFailedUserMessage(bubble, text, attachments));
   failActions.appendChild(edit);
   failActions.appendChild(del);
   if (parent) parent.insertBefore(failActions, wrapper.nextSibling);
@@ -1280,6 +1274,30 @@ const ICON_REGEN = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"`
   + `<path d="M21 3v5h-5"/>`
   + `</svg>`;
 
+// Remove a failed user bubble plus the chrome we wrapped it in
+// (parent wrapper + the trailing edit-icon sibling). Used by retry
+// and edit so the "three-DOM-nodes-act-as-one" detail lives in a
+// single place.
+function removeUserBubbleAndFailureChrome(bubble: HTMLDivElement): void {
+  // Newer DOM: bubble lives inside a .msg-row (added by addMessageBubble).
+  // Removing the row also removes the wrapper, edit-icon, and the
+  // .msg-actions sibling in one shot.
+  const row = bubble.closest<HTMLElement>(".msg-row");
+  if (row) { row.remove(); return; }
+  const wrapper = bubble.closest<HTMLElement>(".msg-user-failed");
+  if (wrapper) {
+    const trailing = wrapper.nextElementSibling;
+    if (trailing && (trailing as HTMLElement).classList?.contains("msg-fail-actions")) {
+      trailing.remove();
+    }
+    wrapper.remove();
+    return;
+  }
+  // Defensive: not wrapped (shouldn't happen for failed entries, but
+  // a transient race could land here). Remove the bare bubble.
+  bubble.remove();
+}
+
 // Remove a streaming / regenerate bubble whose parent might be a
 // .msg-row (post-refactor) or msgs itself (defensive, in case an
 // old code path skipped the wrap). Idempotent — safe to call twice.
@@ -1288,39 +1306,42 @@ function removeBubbleWithRow(bubble: HTMLElement): void {
   (row ?? bubble).remove();
 }
 
-// Resolve the clicked row after the connectivity check. A replay, deletion
-// or session switch during the probe detaches the old bubble.
-async function retryFailedUserMessage(bubble: HTMLDivElement): Promise<void> {
-  if (conversationBusy("chat")) return;
-  if (!(await confirmConnectivity())) { notifyOffline(); return; }
-  if (conversationBusy("chat")) return;
-  const history = currentSession().history;
-  const index = indexOfRenderedBubble(bubble);
-  const item = history[index];
-  if (!item?.failure) return;
-  const row = bubble.closest<HTMLElement>(".msg-row")!;
-  row.querySelector(".msg-fail-actions")!.remove();
-  row.querySelector(".msg.error, .msg.notice")?.remove();
-  bubble.parentElement!.replaceWith(bubble);
-  delete item.failure;
-  item.ts = Date.now();
-  // Older unsent turns belong next to their new reply in server order.
-  if (index !== history.length - 1) {
-    history.splice(index, 1);
-    history.push(item);
-    msgs.append(row);
+// Remove a failed user history entry by matching on (text, ts? — actually
+// we don't carry ts onto the DOM, so we match on text+attachments+
+// failure). Returns true if found and removed. Both retry and edit need
+// this so a single failed turn doesn't sprout duplicates.
+function removeFailedHistoryEntry(text: string, attachments: AttachmentRef[] | undefined): void {
+  const sess = currentSession();
+  const aKey = attachmentsKeyFromRefs(attachments);
+  for (let i = sess.history.length - 1; i >= 0; i--) {
+    const h = sess.history[i]!;
+    if (h.role !== "user" || !h.failure) continue;
+    if (h.text !== text) continue;
+    if (attachmentsKeyFromRefs(h.attachments) !== aKey) continue;
+    sess.history.splice(i, 1);
+    sess.lastActiveAt = Date.now();
+    saveStore();
+    return;
   }
-  await performSend(item.text, item.attachments ?? [], true);
 }
 
-function removeFailedUserMessage(bubble: HTMLDivElement): void {
-  const sess = currentSession();
-  const index = indexOfRenderedBubble(bubble);
-  if (!sess.history[index]?.failure) return;
-  sess.history.splice(index, 1);
-  sess.lastActiveAt = Date.now();
-  removeBubbleWithRow(bubble);
-  saveStore();
+async function retryFailedUserMessage(
+  bubble: HTMLDivElement,
+  text: string,
+  attachments: AttachmentRef[] | undefined,
+): Promise<void> {
+  // While a stream is in flight retry would race the live POST; we'd
+  // either 429 concurrent_request or duplicate the user echo. Silently
+  // ignore — the failure caption stays put, user can retry once the
+  // current turn settles.
+  if (sync.streamAbort) return;
+  // Confirm connectivity before tearing down the failed bubble — an
+  // offline retry must not delete the user's message only to fail again
+  // after a long timeout. Keep the failed bubble in place and notify.
+  if (!(await confirmConnectivity())) { notifyOffline(); return; }
+  removeUserBubbleAndFailureChrome(bubble);
+  removeFailedHistoryEntry(text, attachments);
+  void performSend(text, attachments ? [...attachments] : []);
 }
 
 function editFailedUserMessage(
@@ -1335,7 +1356,8 @@ function editFailedUserMessage(
   if (draft && draft !== text) {
     if (!confirm("当前输入框有未发送的内容，编辑会覆盖。是否继续？")) return;
   }
-  removeFailedUserMessage(bubble);
+  removeUserBubbleAndFailureChrome(bubble);
+  removeFailedHistoryEntry(text, attachments);
   // Image attachments don't restore into the composer chip row — the
   // local blob URLs are gone, and reconstructing chips from file_ids
   // would need a fetch round-trip for the previews. The original
@@ -1359,37 +1381,52 @@ function editFailedUserMessage(
 // + its chrome and the matching history entry. Confirm first since the
 // three failure icons sit close together and a misclick would otherwise
 // throw away the text.
-function deleteFailedUserMessage(bubble: HTMLDivElement): void {
+function deleteFailedUserMessage(
+  bubble: HTMLDivElement,
+  text: string,
+  attachments: AttachmentRef[] | undefined,
+): void {
   if (!confirm("删除该消息？")) return;
-  removeFailedUserMessage(bubble);
+  removeUserBubbleAndFailureChrome(bubble);
+  removeFailedHistoryEntry(text, attachments);
   renderSessionList();
 }
 
-// A terminal failure belongs to the pending turn only. A reply may
-// already have arrived via long-poll while the original request was open.
+// Find the last optimistic user history item matching (text, attachments)
+// and mark it failed. Re-decorates the matching DOM bubble by wrapping
+// it with the failure chrome (retry badge + edit/delete controls). Called
+// by the streaming POST error branches when the failure happens before any
+// chunk lands (close_failed-side outcomes).
 function markLastUserAsFailed(
-  sid: string,
+  text: string,
+  attachments: AttachmentRef[] | undefined,
   reason: FailureReason,
-  detail?: string,
-  severity: "error" | "notice" = "error",
 ): void {
-  const history = store.sessions[sid]?.history;
-  if (!history) return;
-  const item = history.at(-1);
-  if (item?.role !== "user" || item.peerStreamId) return;
-  if (!item.failure) {
-    item.failure = { reason };
+  const sess = currentSession();
+  const aKey = attachmentsKeyFromRefs(attachments);
+  for (let i = sess.history.length - 1; i >= 0; i--) {
+    const h = sess.history[i]!;
+    if (h.role !== "user") continue;
+    if (h.text !== text) continue;
+    if (attachmentsKeyFromRefs(h.attachments) !== aKey) continue;
+    if (h.failure) return;  // already marked
+    h.failure = { reason };
     saveStore();
-  }
-  if (sid !== store.activeId) return;
-  const bubble = msgs.querySelectorAll<HTMLDivElement>(".msg.user, .msg.bot")[history.length - 1];
-  if (!bubble) return;
-  applyUserFailureChrome(bubble, item.text, item.attachments);
-  if (detail) {
-    // Keep the server's explanation with this attempt so retry clears it.
-    const row = bubble.closest<HTMLElement>(".msg-row")!;
-    addMessageBubble(severity, detail, undefined, undefined, { target: row });
-    scrollToEnd();
+    // Walk back through user bubbles in the DOM. The match is the most
+    // recent one NOT already wrapped by .msg-user-failed — wrappers
+    // belong to earlier failed turns.
+    const list = msgs.querySelectorAll<HTMLDivElement>(".msg.user");
+    for (let k = list.length - 1; k >= 0; k--) {
+      const el = list[k]!;
+      const wrapped = el.parentElement && el.parentElement.classList.contains("msg-user-failed");
+      if (wrapped) continue;
+      const tnode = el.querySelector(".msg-text");
+      const elText = tnode ? tnode.textContent ?? "" : el.textContent ?? "";
+      if (elText !== text) continue;
+      applyUserFailureChrome(el, text, attachments);
+      break;
+    }
+    return;
   }
 }
 
@@ -2516,9 +2553,6 @@ function applyEvent(ev: ServerEvent): void {
         store.sessions[sid] = sess;
       }
       const item: HistoryItem = { role: localRole, text: content, ts: ev.ts * 1000 };
-      if (role === "user" && typeof payload.stream_id === "string") {
-        item.peerStreamId = payload.stream_id;
-      }
       if (incomplete && role === "assistant") item.incomplete = true;
       if (attachments) item.attachments = attachments;
       sess.history.push(item);
@@ -2609,20 +2643,6 @@ function applyEvent(ev: ServerEvent): void {
     }
     case "stream_ended": {
       const streamId = payload["stream_id"];
-      // The originating device owns retry. Other devices only displayed a
-      // provisional question and must retract it before a retry arrives.
-      if (typeof streamId === "string" && payload.status === "failed") {
-        const history = store.sessions[sid]?.history;
-        if (history?.at(-1)?.peerStreamId === streamId) {
-          history.pop();
-          if (sid === store.activeId) replayActive();
-        } else if (store.pendingStreams[sid]?.stream_id === streamId) {
-          delete store.pendingStreams[sid];
-          savePendingStreams();
-          updateRefreshButtonState();
-          markLastUserAsFailed(sid, "send_failed");
-        }
-      }
       // Drop sidebar typing indicator + clear the peer stream entry. The
       // message_added events that landed in the same long-poll block
       // already populated the bubble (existing dedup window covers it).
@@ -2635,9 +2655,6 @@ function applyEvent(ev: ServerEvent): void {
       sync.sidebarTypingFor.delete(sid);
       break;
     }
-    case "drop_pins_changed":
-      if (dropOpen) void loadPins();
-      break;
     case "drop_message_added": {
       // Peer device added a Drop message — merge into timeline order.
       const msg = payload as Partial<DropMessage>;
@@ -2659,7 +2676,6 @@ function applyEvent(ev: ServerEvent): void {
       const existing = dropMessages.findIndex((item) => item.id === full.id);
       if (existing >= 0) dropMessages.splice(existing, 1);
       dropMessages.unshift(full);
-      dropSearch.refresh(120);
       dropMessages.sort(compareDropNewestFirst);
       if (dropOpen) renderDropMessages();
       break;
@@ -2668,7 +2684,6 @@ function applyEvent(ev: ServerEvent): void {
       const msgId = payload["id"];
       if (typeof msgId !== "number" || !Number.isInteger(msgId)) break;
       dropLoadSeq += 1;
-      removeDropPin(msgId);
       const idx = dropMessages.findIndex((m) => m.id === msgId);
       if (idx >= 0) {
         dropMessages.splice(idx, 1);
@@ -2684,9 +2699,6 @@ function applyEvent(ev: ServerEvent): void {
       dropBefore = null;
       dropLoadingOlder = false;
       dropHistoryVersion += 1;
-      pinRequest++;
-      applyPins([]);
-      dropSearch.refresh();
       invalidateDropUploads();
       if (dropOpen) renderDropMessages();
       break;
@@ -2710,7 +2722,6 @@ function applyEvents(events: ServerEvent[]): void {
   // pendingLocals + tail-history dedup paths above suppress duplicates.
   try {
     for (const ev of events) applyEvent(ev);
-    if (events.some(ev => ev.session_id === store.activeId)) chatSearch.refresh();
   } finally {
     saveStore();
     renderSessionList();
@@ -2792,9 +2803,6 @@ function ingestConversationList(resp: ServerConversationsResponse): void {
     };
   }
   const pendingSessionIds = new Set(pendingLocals.map((pending) => pending.sessionId));
-  for (const session of Object.values(store.sessions)) {
-    if (session.history.some(item => item.failure)) pendingSessionIds.add(session.id);
-  }
   const deletedSessionIds = new Set(pendingSessionDeletes.map((pending) => pending.sessionId));
   store.sessions = mergePendingLocalSessions(
     next,
@@ -2828,9 +2836,6 @@ function ingestConversationDetail(detail: ServerConversationDetail): void {
       ts: (m.ts ?? detail.updated_at) * 1000,
     };
     if (m.role === "assistant" && m.incomplete === true) item.incomplete = true;
-    if (m.role === "user" && m.stream_id && m.stream_id !== store.pendingStreams[detail.session_id]?.stream_id) {
-      item.peerStreamId = m.stream_id;
-    }
     if ((m.role === "user" || m.role === "assistant") && Array.isArray(m.attachments) && m.attachments.length) {
       // Both sides of the conversation can carry attachments. User
       // uploads, plus `/image` slash-command generations stored under
@@ -2858,7 +2863,6 @@ function ingestConversationDetail(detail: ServerConversationDetail): void {
       serverKeys.add(`${serverRole}|${trimContent(item.text)}|${attachmentsKeyFromRefs(item.attachments)}`);
     }
     for (const local of sess.history) {
-      if (local.failure) continue;
       if (local.role !== "user" && local.role !== "bot") continue;
       const serverRole: ServerRole = local.role === "bot" ? "assistant" : "user";
       const contentKey = trimContent(local.text);
@@ -2872,11 +2876,6 @@ function ingestConversationDetail(detail: ServerConversationDetail): void {
       merged.push(local);
       serverKeys.add(key);
     }
-  }
-  // The user echo can be acknowledged before the first chunk fails.
-  // Keep local retry controls even after that acknowledgement expires.
-  for (const local of sess.history) {
-    if (local.failure) merged.push(local);
   }
   sess.history = merged;
 }
@@ -3416,11 +3415,6 @@ sessionScrollbarEl.addEventListener("keydown", (event) => {
 });
 
 function renderSessionList(): void {
-  if (chatSearchSession !== store.activeId || dropPanelController.isExclusive) {
-    chatSearchSession = store.activeId;
-    chatSearch.close();
-  }
-  updateSearchViews();
   closeSessionSwipe();
   const activeEditor = sessionListEl.querySelector<HTMLInputElement>(".session-title-input");
   if (activeEditor && editingSessionId) editingSessionDraft = activeEditor.value;
@@ -3693,7 +3687,7 @@ async function togglePinSession(id: string): Promise<void> {
 interface DropMessage {
   id: number; device_id: string; device_name: string; kind: "text" | "file";
   text: string; created_at: number; file_id?: string; filename?: string;
-  mime?: string; size?: number; pinned_at?: number;
+  mime?: string; size?: number;
 }
 let dropOpen = false;
 let dropFallbackTimer: ReturnType<typeof setTimeout> | null = null;
@@ -3746,7 +3740,7 @@ function dropStatusText(text: string, bad = false): void {
 }
 function renderDropNotice(): void {
   dropMessagesEl.querySelector("[data-drop-notice]")?.remove();
-  if (!dropNotice || showingPins) return;
+  if (!dropNotice) return;
   const bubble = addMessageBubble(dropNoticeBad ? "error" : "notice", dropNotice, undefined, undefined, { target: dropMessagesEl, scroll: false });
   bubble.dataset.dropNotice = "";
   bubble.setAttribute("role", "status");
@@ -3769,328 +3763,6 @@ function createFileTypeIcon(filename: string | undefined): HTMLElement {
   icon.textContent = letters.slice(0, 4).join("") + (letters.length > 4 ? "…" : "");
   icon.title = extension || "文件";
   return icon;
-}
-
-const pinStrip = document.createElement("section");
-pinStrip.id = "pinnedStrip";
-pinStrip.hidden = true;
-const pinPreview = searchButton("", "跳转到置顶消息");
-pinPreview.id = "pinPreview";
-const pinList = searchButton("", "查看全部置顶消息");
-pinList.id = "pinList";
-pinStrip.append(pinPreview, pinList);
-dropMessagesEl.before(pinStrip);
-const unpinAll = searchButton("", "取消全部置顶");
-unpinAll.id = "unpinAll";
-unpinAll.hidden = true;
-const pinToast = document.createElement("div");
-pinToast.id = "dropPinToast";
-pinToast.setAttribute("role", "status");
-pinToast.hidden = true;
-dropPanelEl.append(unpinAll, pinToast);
-
-let pins: DropMessage[] = [];
-let pinIds = new Set<number>();
-let pinIndex = 0;
-let pinRequest = 0;
-let pinSaving = false;
-let pinToastTimer: number;
-let showingPins = false;
-let timelineOffset = 0;
-let chatSearchSession = store.activeId;
-const chatSearch = new MessageSearch(msgs, searchChat, updateSearchViews);
-const dropSearch = new MessageSearch(dropMessagesEl, searchDrop, updateSearchViews, {
-  has: id => pinIds.has(id),
-  toggle: toggleDropPin,
-});
-const mainHeading = searchHeader($("chatHeader"), leavePins);
-const dropHeading = searchHeader(dropHeader, leavePins);
-
-function updateSearchViews(): void {
-  const count = showingPins ? pins.length : 0;
-  pinStrip.hidden = showingPins || !pins.length || dropSearch.searching;
-  dropPanelEl.classList.toggle("finding", dropSearch.searching);
-  dropPanelEl.classList.toggle("view-pins", showingPins);
-  unpinAll.hidden = !showingPins;
-  unpinAll.textContent = "取消置顶 " + pins.length + " 条消息";
-  unpinAll.setAttribute("aria-label", unpinAll.textContent);
-  if (dropPanelController.isExclusive) {
-    chatSearch.lookup.remove();
-    mainHeading(dropSearch, "Drop", count);
-  } else {
-    mainHeading(chatSearch, currentSession().title);
-    dropHeading(dropSearch, "Drop", count);
-  }
-}
-
-function textKind(text: string): "text" | "link" {
-  return /https?:\/\//i.test(text) ? "link" : "text";
-}
-
-async function searchChat(term: string, type: string) {
-  const items: SearchItem[] = [];
-  const history = currentSession().history.filter(item => item.role === "user" || item.role === "bot");
-  const needle = term.toLowerCase();
-  for (let index = history.length - 1; index >= 0; index--) {
-    const item = history[index]!;
-    const attachment = item.attachments?.[0];
-    const kind = attachment ? "image" : textKind(item.text);
-    const title = item.text || (attachment ? "图片" : "");
-    if ((type && kind !== type) || !title.toLowerCase().includes(needle)) continue;
-    items.push({
-      id: index, kind, title, day: "当前会话", meta: item.role === "user" ? "我" : "助手",
-      photo: attachment ? fileServeUrl(attachment.file_id) + "?preview=1" : undefined,
-      jump: () => {
-        const row = msgs.querySelectorAll<HTMLElement>(".msg-row")[index];
-        if (row) locateMessage(msgs, row);
-      },
-    });
-  }
-  return { items };
-}
-
-async function fetchDropPage(params: URLSearchParams): Promise<DropListResponse> {
-  const resp = await fetchWithTimeout(DROP_MESSAGES_URL + "?" + params, {
-    headers: bearer(), credentials: "same-origin",
-  }, FETCH_TIMEOUT_FAST_MS);
-  if (resp.status === 401) handle401();
-  if (!resp.ok) throw new Error("HTTP " + resp.status);
-  return resp.json();
-}
-
-function dropPhoto(message: DropMessage): string | undefined {
-  if (message.file_id && isDropImage(message.mime, message.filename)) {
-    return DROP_FILE_URL(message.file_id) + "?preview=1";
-  }
-}
-
-async function searchDrop(term: string, type: string, before?: number) {
-  const params = new URLSearchParams({ q: term, type, limit: String(DROP_PAGE_SIZE) });
-  if (before) params.set("before", String(before));
-  const data = await fetchDropPage(params);
-  const items = (data.messages ?? []).map((message): SearchItem => {
-    const date = new Date(message.created_at * 1000);
-    const time = date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
-    const photo = dropPhoto(message);
-    const media = message.mime?.split("/")[0];
-    let kind: SearchItem["kind"] = "file";
-    if (message.kind === "text") kind = textKind(message.text);
-    else if (photo) kind = "image";
-    else if (media === "video" || media === "audio") kind = media;
-    return {
-      id: message.id, kind, title: message.filename || message.text, photo,
-      day: date.toLocaleDateString("zh-CN"),
-      meta: message.kind === "file" ? dropFileSize(message.size) + " · " + time : time,
-      jump: () => void jumpToDrop(message),
-    };
-  });
-  return { items, before: data.before };
-}
-
-function showPinToast(message: string, undoIds?: number[]): void {
-  window.clearTimeout(pinToastTimer);
-  pinToast.textContent = message;
-  if (undoIds) {
-    const undo = searchButton("", "撤销");
-    undo.textContent = "撤销";
-    undo.onclick = () => {
-      pinToast.hidden = true;
-      void savePins(undoIds, true);
-    };
-    pinToast.append(undo);
-  }
-  pinToast.hidden = false;
-  pinToastTimer = window.setTimeout(() => { pinToast.hidden = true; }, 5000);
-}
-
-function renderPinPreview(): void {
-  const message = pins[pinIndex];
-  if (!message) return;
-  const segments = Math.min(pins.length, 6);
-  const rail = document.createElement("span");
-  rail.className = "rail";
-  for (let i = 0; i < segments; i++) {
-    const segment = document.createElement("i");
-    if (i === Math.min(pinIndex, segments - 1)) segment.className = "lit";
-    rail.append(segment);
-  }
-  pinPreview.replaceChildren(rail);
-  const photo = dropPhoto(message);
-  if (photo) {
-    const image = document.createElement("img");
-    image.alt = "";
-    image.src = photo;
-    pinPreview.append(image);
-  }
-  const label = document.createElement("span");
-  label.className = "pinned-text";
-  label.innerHTML = "<b>置顶消息</b><span></span>";
-  label.lastElementChild!.textContent = message.filename || message.text;
-  pinPreview.append(label);
-  pinList.textContent = (pinIndex + 1) + " / " + pins.length;
-  pinList.insertAdjacentHTML("beforeend", searchIcon("pins"));
-}
-
-function updatePinRow(row: HTMLElement): void {
-  const pinned = pinIds.has(Number(row.dataset.dropId));
-  const button = row.querySelector<HTMLButtonElement>(".msg-action-pin")!;
-  setPinButton(button, pinned);
-  const mark = row.querySelector(".pin-mark");
-  if (pinned && !mark) {
-    const badge = document.createElement("span");
-    badge.className = "pin-mark";
-    badge.title = "已置顶";
-    badge.innerHTML = searchIcon("pin");
-    (row.querySelector(".msg-file") || row.querySelector(".msg"))!.append(badge);
-  } else if (!pinned) mark?.remove();
-  if (showingPins) {
-    row.tabIndex = 0;
-    row.setAttribute("role", "button");
-    row.title = "跳转到原消息";
-  } else {
-    row.removeAttribute("tabindex");
-    row.removeAttribute("role");
-    row.removeAttribute("title");
-  }
-}
-
-function applyPins(messages: DropMessage[]): void {
-  const next = messages.sort((a, b) => b.pinned_at! - a.pinned_at! || compareDropNewestFirst(a, b));
-  if (pins[0]?.id !== next[0]?.id || pinIndex >= next.length) pinIndex = 0;
-  pins = next;
-  pinIds = new Set(pins.map(message => message.id));
-  renderPinPreview();
-  dropSearch.syncPins();
-  if (!pins.length && showingPins) leavePins();
-  else {
-    updateSearchViews();
-    if (showingPins) renderDropMessages();
-    else for (const row of dropMessagesEl.querySelectorAll<HTMLElement>("[data-drop-id]")) updatePinRow(row);
-  }
-}
-
-async function loadPins(): Promise<void> {
-  const seq = ++pinRequest;
-  const messages: DropMessage[] = [];
-  const params = new URLSearchParams({ pinned: "1", limit: "200" });
-  try {
-    while (dropOpen && seq === pinRequest) {
-      const page = await fetchDropPage(params);
-      messages.push(...(page.messages ?? []));
-      if (!page.before || params.get("before") === String(page.before)) break;
-      params.set("before", String(page.before));
-    }
-    if (dropOpen && seq === pinRequest) applyPins(messages.filter(message => message.pinned_at !== undefined));
-  } catch (error) {
-    if (seq === pinRequest) showPinToast("置顶加载失败：" + (error as Error).message);
-  }
-}
-
-function toggleDropPin(id: number): void {
-  void savePins([id], !pinIds.has(id));
-}
-
-async function savePins(ids: number[], pinned: boolean, bulk = false): Promise<void> {
-  if (pinSaving) return;
-  pinSaving = true;
-  try {
-    const response = await fetchWithTimeout(API + "/drop/pins", {
-      method: "POST", credentials: "same-origin",
-      headers: { ...bearer(), "Content-Type": "application/json" },
-      body: JSON.stringify({ ids, pinned }),
-    }, FETCH_TIMEOUT_FAST_MS);
-    if (response.status === 401) { handle401(); return; }
-    if (!response.ok) throw new Error("HTTP " + response.status);
-    const result = await response.json() as { changed: number };
-    await loadPins();
-    if (bulk && result.changed) showPinToast("已取消置顶 " + result.changed + " 条消息", ids);
-  } catch (error) {
-    showPinToast("置顶更新失败：" + (error as Error).message);
-  } finally {
-    pinSaving = false;
-  }
-}
-
-function leavePins(): void {
-  showingPins = false;
-  updateSearchViews();
-  renderDropMessages();
-  dropMessagesEl.scrollTop = timelineOffset;
-  updateDropScrollButton();
-  rememberDropRowGeometry();
-}
-
-pinList.onclick = () => {
-  jumpRequest++;
-  timelineOffset = dropMessagesEl.scrollTop;
-  showingPins = true;
-  updateSearchViews();
-  renderDropMessages({ forceBottom: true });
-};
-pinPreview.onclick = () => {
-  void jumpToDrop(pins[pinIndex]!);
-  if (pins.length > 1) {
-    pinIndex = (pinIndex + 1) % pins.length;
-    window.setTimeout(renderPinPreview, 230);
-  }
-};
-unpinAll.onclick = () => void savePins(pins.map(message => message.id), false, true);
-
-function activatePin(event: MouseEvent | KeyboardEvent): void {
-  if (!showingPins || ("key" in event && !["Enter", " "].includes(event.key))) return;
-  const row = (event.target as Element).closest<HTMLElement>("[data-drop-id]");
-  if (!row) return;
-  event.preventDefault();
-  event.stopImmediatePropagation();
-  const message = pins.find(item => item.id === Number(row.dataset.dropId))!;
-  leavePins();
-  void jumpToDrop(message);
-}
-dropMessagesEl.addEventListener("click", activatePin, true);
-dropMessagesEl.addEventListener("keydown", activatePin, true);
-
-let jumpRequest = 0;
-async function jumpToDrop(message: DropMessage): Promise<void> {
-  const seq = ++jumpRequest;
-  const version = dropHistoryVersion;
-  const find = () => dropMessagesEl.querySelector<HTMLElement>(`[data-drop-id="${message.id}"]`);
-  try {
-    if (!find() && !dropMessages.length) await loadDropMessages();
-    if (!dropOpen || seq !== jumpRequest || version !== dropHistoryVersion) return;
-    // Extend the same timeline up to the target, rendering only once. An
-    // imported note's id alone does not tell us its position in history.
-    const pages: DropMessage[] = [];
-    let cursor = dropBefore;
-    while (cursor && isOlderDropMessage(message, cursor) && !find()) {
-      const page = await fetchDropPage(new URLSearchParams({ before: String(cursor.id), limit: "200" }));
-      if (!dropOpen || seq !== jumpRequest || version !== dropHistoryVersion) return;
-      const incoming = page.messages ?? [];
-      pages.push(...incoming);
-      const next = dropCursorFromResponse(page, incoming);
-      if (next && !isOlderDropMessage(next, cursor)) break;
-      cursor = next;
-    }
-    if (pages.length) {
-      const merged = new Map(pages.map(item => [item.id, item]));
-      for (const item of dropMessages) merged.set(item.id, item);
-      dropMessages = [...merged.values()].sort(compareDropNewestFirst);
-      dropBefore = cursor;
-      dropHasMore = cursor !== null;
-      renderDropMessages();
-    }
-    const row = find();
-    if (row) locateMessage(dropMessagesEl, row);
-    else showPinToast("找不到这条消息");
-  } catch (error) {
-    showPinToast("定位失败：" + (error as Error).message);
-  }
-}
-
-function removeDropPin(id: number): void {
-  jumpRequest++;
-  dropSearch.refresh(120);
-  if (pinIds.has(id)) applyPins(pins.filter(message => message.id !== id));
-  if (dropOpen) void loadPins();
 }
 
 function clearDropFallbackTimer(): void {
@@ -4265,19 +3937,18 @@ function renderDropMessages(options: { forceBottom?: boolean } = {}): void {
   const anchorTop = anchor?.getBoundingClientRect().top;
   const existing = new Map(rows.map((row) => [Number(row.dataset.dropId), row]));
   const children: HTMLElement[] = [];
-  const timeline = showingPins ? [...pins].sort(compareDropNewestFirst) : dropMessages;
-  if (!timeline.length) {
+  if (!dropMessages.length) {
     const empty = emptyStateTemplate.cloneNode(true) as HTMLElement;
     empty.removeAttribute("id");
     empty.querySelector(".empty-title")!.textContent = "还没有 Drop 内容";
     empty.querySelector(".empty-hint")!.textContent = "把文字或文件发到这里，其他设备会立即看到。";
     children.push(empty);
   }
-  const older = showingPins ? null : createDropLoadOlderButton();
+  const older = createDropLoadOlderButton();
   if (older) children.push(older);
-  for (const item of [...timeline].reverse()) {
+  for (const item of [...dropMessages].reverse()) {
     const cached = existing.get(item.id);
-    if (cached) { updatePinRow(cached); children.push(cached); continue; }
+    if (cached) { children.push(cached); continue; }
     const image = !!item.file_id && isDropImage(item.mime, item.filename);
     const attachments = image ? [{ file_id: item.file_id!, mime: item.mime || "application/octet-stream" }] : undefined;
     const bubble = addMessageBubble(item.device_id === dropDeviceId ? "user" : "bot", item.text, attachments, undefined, {
@@ -4301,7 +3972,6 @@ function renderDropMessages(options: { forceBottom?: boolean } = {}): void {
     if (item.kind === "file" && item.file_id && !image) {
       appendDropFileLink(bubble, item);
     }
-    updatePinRow(row);
   }
   // Keep unchanged rows mounted so live updates preserve keyboard focus,
   // image state and touch actions while the user is reading older messages.
@@ -4344,7 +4014,6 @@ function dropCursorFromResponse(data: DropListResponse, messages: DropMessage[])
 }
 
 function resetDropAfterImport(): void {
-  jumpRequest++;
   dropLoadSeq += 1;
   dropHasMore = false;
   dropBefore = null;
@@ -4360,12 +4029,14 @@ function resetDropAfterImport(): void {
 }
 
 async function loadDropMessages(options: { preserveOlder?: boolean } = {}): Promise<void> {
-  if (dropOpen) void loadPins();
-  dropSearch.refresh(120);
   const preserveOlder = options.preserveOlder === true;
   const requestSeq = ++dropLoadSeq;
   try {
-    const data = await fetchDropPage(new URLSearchParams({ limit: String(DROP_PAGE_SIZE) }));
+    const url = `${DROP_MESSAGES_URL}?limit=${DROP_PAGE_SIZE}`;
+    const resp = await fetchWithTimeout(url, { headers: bearer(), credentials: "same-origin" }, FETCH_TIMEOUT_FAST_MS);
+    if (resp.status === 401) { handle401(); return; }
+    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    const data = await resp.json() as DropListResponse;
     if (requestSeq !== dropLoadSeq) return;
     const incoming = Array.isArray(data.messages) ? data.messages : [];
     if (preserveOlder && dropMessages.length) {
@@ -4419,7 +4090,11 @@ async function loadOlderDropMessages(): Promise<void> {
   if (dropOpen) renderDropMessages();
   const requestSeq = ++dropLoadSeq;
   try {
-    const data = await fetchDropPage(new URLSearchParams({ limit: String(DROP_PAGE_SIZE), before: String(cursor.id) }));
+    const url = `${DROP_MESSAGES_URL}?limit=${DROP_PAGE_SIZE}&before=${encodeURIComponent(String(cursor.id))}`;
+    const resp = await fetchWithTimeout(url, { headers: bearer(), credentials: "same-origin" }, FETCH_TIMEOUT_FAST_MS);
+    if (resp.status === 401) { handle401(); return; }
+    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    const data = await resp.json() as DropListResponse;
     if (requestSeq !== dropLoadSeq) return;
     const incoming = Array.isArray(data.messages) ? data.messages : [];
     const incomingIds = new Set(incoming.map((item) => item.id));
@@ -4462,7 +4137,6 @@ async function deleteDropMessage(id: number): Promise<void> {
     if (!resp.ok && resp.status !== 404) throw new Error("HTTP " + resp.status);
     dropLoadSeq += 1;
     dropMessages = dropMessages.filter((m) => m.id !== id);
-    removeDropPin(id);
     if (dropOpen) renderDropMessages();
   } catch (e) { dropStatusText("删除失败：" + (e as Error).message, true); }
 }
@@ -4511,7 +4185,6 @@ async function sendDrop(): Promise<void> {
   const ready = pending.filter((a) => a.file_id);
   if (!text && !ready.length) return;
   if ([...text].length > 16000) { dropStatusText("文本超过 16,000 字符限制", true); return; }
-  dropSearch.close();
   const historyVersion = dropHistoryVersion;
   dropSending = true;
   renderComposerAttachments();
@@ -4574,11 +4247,6 @@ function closeDrop(restoreFocus = true): void {
   // Also cancel a pending restore if the user picks a chat before /site loads.
   rememberDropOpen(false);
   if (!dropOpen) return;
-  dropSearch.close();
-  if (showingPins) leavePins();
-  jumpRequest++;
-  pinRequest++;
-  pinToast.hidden = true;
   dropOpen = false;
   clearDropFallbackTimer();
   dropMessagesEl.hidden = true;
@@ -5808,7 +5476,6 @@ async function send(): Promise<void> {
   // a few seconds, and whatever the user typed in that window must not be
   // dropped by the clear below.
   if (context !== composerContext) return;
-  chatSearch.close();
   const message = inputEl.value.trim();
   let readyAttachments: AttachmentRef[] = composerAttachments
     .filter((a) => a.state === "ready" && a.file_id)
@@ -5872,11 +5539,7 @@ function cancelInflightSend(): void {
   if (sync.sendAbort) { sync.sendAbort.abort(); sync.sendAbort = null; }
 }
 
-async function performSend(
-  message: string,
-  readyAttachments: AttachmentRef[],
-  retry = false,
-): Promise<void> {
+async function performSend(message: string, readyAttachments: AttachmentRef[]): Promise<void> {
   if (!message && !readyAttachments.length) return;
   // Re-entry guard: while a stream is in flight the same button is the
   // stop button, so only the streaming click path should reach abort, not
@@ -5897,16 +5560,17 @@ async function performSend(
   const isFirstUserMsg = !sessBefore.history.some((h) => h.role === "user");
   const eligibleForAutoTitle = isFirstUserMsg && sessBefore.titleManual !== true && message.length > 0;
 
-  if (!retry) {
-    addMessageBubble("user", message, readyAttachments);
-    const userItem: HistoryItem = { role: "user", text: message, ts: Date.now() };
-    if (readyAttachments.length) userItem.attachments = readyAttachments;
-    if (isImageCommand(message)) {
-      const sz = currentImgSize();
-      if (sz) userItem.size = sz;
-    }
-    sessBefore.history.push(userItem);
+  // Optimistic user echo: render immediately, push to local history, register
+  // dedup entry so the eventual `message_added` from long-poll is dropped
+  // (matched on session_id+role+content+attachments+ts, see consumeIfDuplicate).
+  addMessageBubble("user", message, readyAttachments.length ? readyAttachments : undefined);
+  const userItem: HistoryItem = { role: "user", text: message, ts: Date.now() };
+  if (readyAttachments.length) userItem.attachments = readyAttachments;
+  if (isImageCommand(message)) {
+    const sz = currentImgSize();
+    if (sz) userItem.size = sz;
   }
+  sessBefore.history.push(userItem);
   sessBefore.lastActiveAt = Date.now();
   if (sessBefore.title === "新会话" || !sessBefore.title) sessBefore.title = deriveTitle(sessBefore.history);
   recordOptimistic(sid, "user", message, readyAttachments.length ? readyAttachments : undefined);
@@ -6337,7 +6001,7 @@ async function attachStreamingBubble(opts: StreamingAttachOpts): Promise<Streami
       // 重试按钮，但服务端实际继续生成并通过长轮询推送完整回复。
       discardBubble();
       if (kind === "post" && !streamId) {
-        markLastUserAsFailed(sid, "stopped");
+        markLastUserAsFailed(opts.message ?? "", opts.attachments, "stopped");
       }
       return "ok";
     }
@@ -6401,14 +6065,17 @@ async function attachStreamingBubble(opts: StreamingAttachOpts): Promise<Streami
         return "ok";
       }
       discardBubble();
-      // An explicit terminal error before the first chunk means the
-      // server closed this stream without persisting a pair. A truncated
-      // connection alone says nothing about whether generation finished.
-      if (sce.payload.error || (kind === "post" && !streamId)) {
-        markLastUserAsFailed(
-          sid, "send_failed", streamId ? streamErrorCopy(sce.code) : undefined,
-          isSoft ? "notice" : "error",
-        );
+      // No content arrived → user message effectively didn't go through.
+      // Mark it failed so the bubble keeps the retry/edit affordance
+      // instead of dropping a separate red error bubble the user can't
+      // act on. Resume-kind keeps the old behavior because resume doesn't
+      // own a user echo to attach the failure to.
+      // 但是：只有在服务端未接受请求时（!streamId）才标记失败。
+      // streamId 存在但收到 error 帧说明 LLM 调用失败，但请求本身
+      // 已被服务端接受并持久化——标记为 send_failed 会误导用户认为
+      // 消息未送达，实际上只是生成阶段出错。
+      if (kind === "post" && !streamId) {
+        markLastUserAsFailed(opts.message ?? "", opts.attachments, "send_failed");
       } else if (isSoft) {
         addMessageBubble("notice", streamErrorCopy(sce.code));
       } else if (!sessionEndsWithRecentBotReply(sid)) {
@@ -6696,8 +6363,10 @@ async function runNonStreamingSend(sid: string, message: string, attachments: At
       addMessageBubble("error", "页面来源未在 allowed_origins 中。");
       return;
     }
-    // Disabled generation and an empty prompt require a change before sending.
-    // For provider failures, retain the detail alongside the retry controls.
+    // Image-gen specific errors. Treat as terminal notices (no retry
+    // button) because the user typically needs to either turn the
+    // feature on, fix the API key, shorten the prompt, or wait —
+    // pressing 重试 with the same text won't help.
     const imageDetail = typeof payload.detail === "string"
       ? String(payload.detail).slice(0, 200)
       : "";
@@ -6710,8 +6379,8 @@ async function runNonStreamingSend(sid: string, message: string, attachments: At
       return;
     }
     if (err === "image_timeout") {
-      markLastUserAsFailed(
-        sid, "send_failed",
+      addMessageBubble(
+        "error",
         imageDetail
           ? `生图超时：${imageDetail}`
           : "生图超时，请稍后再试，或在设置里增大「请求总超时」。",
@@ -6723,8 +6392,8 @@ async function runNonStreamingSend(sid: string, message: string, attachments: At
       // unknown parameter, etc.) into `detail`. Show it so the
       // operator can fix the actual config issue instead of a
       // generic "请检查管理员的生图配置".
-      markLastUserAsFailed(
-        sid, "send_failed",
+      addMessageBubble(
+        "error",
         imageDetail
           ? `生图失败：${imageDetail}`
           : "生图失败，请检查管理员的生图配置。",
@@ -6732,8 +6401,8 @@ async function runNonStreamingSend(sid: string, message: string, attachments: At
       return;
     }
     if (err === "empty_image_reply") {
-      markLastUserAsFailed(
-        sid, "send_failed",
+      addMessageBubble(
+        "error",
         imageDetail
           ? `生图返回为空：${imageDetail}`
           : "生图服务返回为空，请稍后再试或更换 prompt。",
@@ -6744,7 +6413,7 @@ async function runNonStreamingSend(sid: string, message: string, attachments: At
     // path remaining, etc.). Mark the user bubble failed instead of
     // dropping a generic red bubble — the user gets a 重试 button right
     // where they sent, matching ChatGPT/iMessage patterns.
-    markLastUserAsFailed(sid, "send_failed");
+    markLastUserAsFailed(message, attachments, "send_failed");
   } catch (error) {
     // A session op (delete / switch / new) aborted this send via
     // cancelInflightSend — the turn was abandoned on purpose (its bubble may
@@ -6760,13 +6429,13 @@ async function runNonStreamingSend(sid: string, message: string, attachments: At
       if (sync.imageStopRequested) {
         sync.imageStopRequested = false;
         hideTyping();
-        markLastUserAsFailed(sid, "stopped");
+        markLastUserAsFailed(message, attachments, "stopped");
       }
       return;
     }
     // Network error, fetch timeout, etc. Same treatment as retryable
     // server failures above.
-    markLastUserAsFailed(sid, "send_failed");
+    markLastUserAsFailed(message, attachments, "send_failed");
   } finally {
     if (sync.sendAbort === ac) sync.sendAbort = null;
   }
@@ -7529,16 +7198,7 @@ function bindConversationDocument(doc: Document): void {
     }
   }, { passive: true });
   doc.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape" || event.isComposing) return;
-    const inDrop = dropPanelController.isExclusive || dropPanelEl.contains(event.target as Node);
-    const search = inDrop ? dropSearch : chatSearch;
-    if (search.searching || (inDrop && showingPins)) {
-      event.preventDefault();
-      event.stopPropagation();
-      if (search.searching) search.close();
-      else leavePins();
-      return;
-    }
+    if (event.key !== "Escape") return;
     for (const conversation of ["chat", "drop"] as const) {
       const { plusBtn, plusMenu } = composerView(conversation);
       if (plusMenu.ownerDocument !== doc || !isPlusMenuOpen(conversation)) continue;

@@ -112,49 +112,6 @@ async def real_service(tmp_path: Path):
 
 @pytest.mark.asyncio
 class TestRecordChatPairRealSqlite:
-    async def test_legacy_failed_question_is_excluded_from_recovered_history(self, real_service):
-        from astrbot_plugin_webchat_gateway.storage.base import NewEvent
-
-        service, storage, _cm, _bus = real_service
-        session = {"token_name": "alice", "session_id": "s1"}
-        # Older builds counted the provisional question even on failure.
-        await storage.upsert_session_meta(**session, message_count=1, now=1)
-        await storage.append_updates(
-            token_name="alice",
-            events=[
-                NewEvent("message_added", "s1", '{"role":"user","content":"same"}'),
-                NewEvent("stream_started", "s1", '{"stream_id":"old"}'),
-                NewEvent("stream_ended", "s1", '{"stream_id":"old","status":"failed"}'),
-            ],
-            now=1,
-        )
-        await service.record_chat_pair(**session, user_text="same", assistant_text="ok")
-        detail = await service.get_conversation(**session)
-        assert [msg["content"] for msg in detail.messages] == ["same", "ok"]
-
-    async def test_failed_stream_retry_recovers_only_the_completed_turn(self, real_service):
-        service, storage, _cm, _bus = real_service
-        session = {"token_name": "alice", "session_id": "s1"}
-        await service.record_chat_pair(**session, user_text="same", assistant_text="one")
-        previous = await service.emit_stream_started(
-            **session, user_text="same", stream_id="failed"
-        )
-        await service.emit_stream_ended(
-            **session, stream_id="failed", status="failed", previous_summary=previous
-        )
-        meta = await storage.get_session_meta(**session)
-        assert (meta.message_count, meta.preview) == (2, "one")
-        await service.emit_stream_started(**session, user_text="same", stream_id="retry")
-        await service.record_chat_pair(
-            **session, user_text="same", assistant_text="two", user_already_emitted=True
-        )
-        await service.emit_stream_ended(**session, stream_id="retry", status="ok")
-        # This fixture has no CM history, so a reload relies on event replay.
-        detail = await service.get_conversation(**session)
-        assert [msg["content"] for msg in detail.messages] == ["same", "one", "same", "two"]
-        meta = await storage.get_session_meta(**session)
-        assert meta.message_count == 4
-
     async def test_first_pair_creates_session_meta_and_events(
         self, real_service
     ):

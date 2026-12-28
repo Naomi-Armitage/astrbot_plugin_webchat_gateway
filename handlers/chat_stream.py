@@ -371,7 +371,7 @@ def make_chat_stream_handler(deps: ChatDeps):
             # received the stream_id, announce the stream to peer devices.
             # This also emits the user's message_added event, so peers can
             # show the user bubble immediately before assistant chunks arrive.
-            handle_obj.previous_summary = await deps.conv_service.emit_stream_started(
+            await deps.conv_service.emit_stream_started(
                 token_name=token.name,
                 session_id=data.session_id,
                 user_text=data.message,

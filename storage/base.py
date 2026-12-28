@@ -164,7 +164,6 @@ class DropMessageRow:
     size_bytes: int
     created_at: int
     deleted_at: int | None
-    pinned_at: int | None = None
 
 
 class AbstractStorage(ABC):
@@ -723,9 +722,6 @@ class AbstractStorage(ABC):
         limit: int,
         before_id: int | None,
         include_deleted: bool,
-        query: str = "",
-        category: str = "",
-        pinned_only: bool = False,
     ) -> list[DropMessageRow]:
         """Return rows by (created_at DESC, id DESC), newest first.
 
@@ -734,12 +730,6 @@ class AbstractStorage(ABC):
         remain valid. `include_deleted=False` hides soft-deleted rows (used
         by the chat client); `True` exposes them (used by the prune sweep).
         """
-
-    @abstractmethod
-    async def set_drop_pins(
-        self, *, token_name: str, ids: list[int], pinned_at: int | None
-    ) -> int:
-        """Change the pin state of live messages and return the number changed."""
 
     @abstractmethod
     async def get_drop_message(

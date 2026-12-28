@@ -412,10 +412,6 @@ class ConfigView:
         return f"{self.endpoint_prefix}/drop/messages"
 
     @property
-    def drop_pins_path(self) -> str:
-        return f"{self.endpoint_prefix}/drop/pins"
-
-    @property
     def drop_message_item_path(self) -> str:
         return f"{self.endpoint_prefix}/drop/messages/{{message_id}}"
 

@@ -111,7 +111,6 @@ class StreamHandle:
     # 90-day cascade prune runs, which is a quota leak we accept in
     # exchange for not breaking already-rendered peer UI.
     user_message_emitted: bool = False
-    previous_summary: tuple[int, str] | None = None
     # The atomic daily-quota reservation made when the stream opened. The
     # HTTP handler commits it on a content-delivering terminal (close_ok /
     # close_incomplete); close_failed refunds it. None until reserved — and
@@ -664,7 +663,6 @@ class StreamRegistry:
                     session_id=handle.session_id,
                     stream_id=handle.stream_id,
                     status=event_status,
-                    previous_summary=handle.previous_summary,
                 )
             except Exception:
                 logger.exception(

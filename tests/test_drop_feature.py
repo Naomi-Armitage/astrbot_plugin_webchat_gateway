@@ -40,7 +40,7 @@ class TestDropSchema:
         ) as cursor:
             row = await cursor.fetchone()
         assert row is not None
-        assert row["value"] == CURRENT_SCHEMA_VERSION == "9"
+        assert row["value"] == CURRENT_SCHEMA_VERSION == "8"
 
         async with storage._db.execute(
             "SELECT name FROM sqlite_master WHERE type='table' "
@@ -165,7 +165,6 @@ class TestDropSchema:
         storage = SqliteStorage(str(tmp_path / "v7.db"))
         await storage.initialize()
         try:
-            await storage._db.execute("ALTER TABLE webchat_drop_messages DROP COLUMN pinned_at")
             await storage._db.execute(
                 "DROP INDEX idx_drop_messages_token_time_id"
             )
@@ -186,8 +185,7 @@ class TestDropSchema:
                 async with storage._db.execute(
                     "SELECT value FROM _schema_meta WHERE key = 'schema_version'"
                 ) as cursor:
-                    assert (await cursor.fetchone())["value"] == "9"
-                await storage._db.execute("SELECT pinned_at FROM webchat_drop_messages")
+                    assert (await cursor.fetchone())["value"] == "8"
             finally:
                 await storage.close()
 

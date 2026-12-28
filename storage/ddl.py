@@ -19,7 +19,7 @@ is safe. Cross-version upgrades happen inside each backend's `initialize()`.
 
 from __future__ import annotations
 
-CURRENT_SCHEMA_VERSION = "9"
+CURRENT_SCHEMA_VERSION = "8"
 
 SCHEMA_SQLITE: tuple[str, ...] = (
     """
@@ -134,8 +134,7 @@ SCHEMA_SQLITE: tuple[str, ...] = (
         mime        TEXT    NOT NULL DEFAULT '',
         size_bytes  INTEGER NOT NULL DEFAULT 0,
         created_at  INTEGER NOT NULL,
-        deleted_at  INTEGER NULL,
-        pinned_at   INTEGER NULL
+        deleted_at  INTEGER NULL
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_drop_messages_token_created "
@@ -318,7 +317,6 @@ SCHEMA_MYSQL: tuple[str, ...] = (
         size_bytes  BIGINT NOT NULL DEFAULT 0,
         created_at  BIGINT NOT NULL,
         deleted_at  BIGINT NULL,
-        pinned_at   BIGINT NULL,
         INDEX idx_drop_messages_token_id (token_name, id),
         INDEX idx_drop_messages_token_time_id (token_name, created_at, id),
         INDEX idx_drop_messages_token_deleted (token_name, deleted_at),
@@ -505,6 +503,3 @@ V7_TO_V8_MYSQL = (
     "CREATE INDEX idx_drop_messages_token_time_id "
     "ON webchat_drop_messages (token_name, created_at, id)"
 )
-
-V8_TO_V9_SQLITE = "ALTER TABLE webchat_drop_messages ADD COLUMN pinned_at INTEGER NULL"
-V8_TO_V9_MYSQL = "ALTER TABLE webchat_drop_messages ADD COLUMN pinned_at BIGINT NULL"
