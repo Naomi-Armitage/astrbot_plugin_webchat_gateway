@@ -60,6 +60,7 @@ from ..core.ip_guard import IpGuard
 from ..core.ratelimit import PerTokenUploadGate
 from ..core.audit import AuditLogger
 from ..storage.base import AbstractStorage, FileRow, NewEvent
+from ..storage.drop_filters import DROP_CATEGORIES
 from .admin_tokens import ServiceError
 from .common import (
     build_cors_headers,
@@ -74,6 +75,7 @@ from .conversations_overlay import (
     EVENT_DROP_HISTORY_IMPORTED,
     EVENT_DROP_MESSAGE_ADDED,
     EVENT_DROP_MESSAGE_DELETED,
+    EVENT_DROP_PINS_CHANGED,
 )
 from .edge_drop_import import (
     EDGE_DROP_IMPORT_DEVICE_ID,
@@ -240,6 +242,8 @@ def _drop_message_payload(row: Any) -> dict:
         "text": row.text,
         "created_at": row.created_at,
     }
+    if row.pinned_at is not None:
+        out["pinned_at"] = row.pinned_at
     if row.kind == "file":
         out["file_id"] = row.file_id
         out["filename"] = row.filename
@@ -1033,6 +1037,14 @@ def make_drop_handlers(deps: DropDeps):
             1,
             _MAX_DROP_PAGE_SIZE,
         )
+        query = request.query.get("q", "").strip()
+        category = request.query.get("type", "")
+        pinned = request.query.get("pinned", "0")
+        if category not in DROP_CATEGORIES or pinned not in ("0", "1") or len(query) > 512:
+            return json_response(
+                {"error": "invalid_filter"}, status=400,
+                origin=origin, allowed_origins=allowed, same_origin_host=gated.same_host,
+            )
         before_raw = (request.query.get("before") or "").strip()
         before_id: int | None = None
         if before_raw:
@@ -1044,7 +1056,7 @@ def make_drop_handlers(deps: DropDeps):
                     origin=origin, allowed_origins=allowed,
                     same_origin_host=gated.same_host,
                 )
-            if before_id < 0:
+            if not 0 <= before_id < 2**63:
                 return json_response(
                     {"error": "invalid_cursor"}, status=400,
                     origin=origin, allowed_origins=allowed,
@@ -1061,6 +1073,9 @@ def make_drop_handlers(deps: DropDeps):
                 limit=limit + 1,
                 before_id=before_id,
                 include_deleted=False,
+                query=query,
+                category=category,
+                pinned_only=pinned == "1",
             )
         except ServiceError:
             raise
@@ -1087,6 +1102,49 @@ def make_drop_handlers(deps: DropDeps):
             origin=origin,
             allowed_origins=allowed,
             same_origin_host=gated.same_host,
+        )
+
+    async def update_pins(request: web.Request) -> web.Response:
+        gated = await gate_request(request, deps)
+        if isinstance(gated, web.Response):
+            return gated
+        if not deps.enabled:
+            return _disabled(request, gated.origin)
+        try:
+            payload = await request.json()
+        except ValueError:
+            payload = None
+        ids = payload.get("ids") if isinstance(payload, dict) else None
+        pinned = payload.get("pinned") if isinstance(payload, dict) else None
+        if (
+            not isinstance(pinned, bool) or not isinstance(ids, list)
+            or not 1 <= len(ids) <= 10000
+            or any(type(mid) is not int or not 0 < mid < 2**63 for mid in ids)
+        ):
+            return json_response(
+                {"error": "invalid_payload"}, status=400,
+                origin=gated.origin, allowed_origins=allowed, same_origin_host=gated.same_host,
+            )
+
+        name = gated.token.name
+        async with deps.upload_gate.acquire(name):
+            now = time.time()
+            changed = await deps.storage.set_drop_pins(
+                token_name=name, ids=ids, pinned_at=int(now * 1000) if pinned else None,
+            )
+            if changed:
+                await _push_events(
+                    name,
+                    [NewEvent(event_type=EVENT_DROP_PINS_CHANGED, session_id=DROP_SESSION_ID, payload="{}")],
+                    int(now),
+                )
+                await deps.audit.write(
+                    "drop_pins_changed", name=name, ip=gated.ip,
+                    detail={"pinned": pinned, "count": changed},
+                )
+        return json_response(
+            {"ok": True, "changed": changed}, origin=gated.origin,
+            allowed_origins=allowed, same_origin_host=gated.same_host,
         )
 
     # ----- DELETE {prefix}/drop/messages/{message_id} -----
@@ -1377,6 +1435,7 @@ def make_drop_handlers(deps: DropDeps):
         "import": import_drop,
         "upload": upload_drop,
         "list": list_drop,
+        "pins": update_pins,
         "delete": delete_drop,
         "clear": clear_drop,
         "discard_file": discard_drop_file,

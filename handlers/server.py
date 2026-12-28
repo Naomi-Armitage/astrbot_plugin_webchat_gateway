@@ -222,6 +222,8 @@ def build_app(deps: ServerDeps) -> web.Application:
     app.router.add_options(cfg.drop_upload_path, drop_preflight)
     app.router.add_get(cfg.drop_messages_path, drop["list"])
     app.router.add_options(cfg.drop_messages_path, drop_preflight)
+    app.router.add_post(cfg.drop_pins_path, drop["pins"])
+    app.router.add_options(cfg.drop_pins_path, drop_preflight)
     app.router.add_delete(cfg.drop_message_item_path, drop["delete"])
     app.router.add_options(cfg.drop_message_item_path, drop_preflight)
     app.router.add_post(cfg.drop_clear_path, drop["clear"])
